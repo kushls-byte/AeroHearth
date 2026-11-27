@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Callable
 
 
 # US EPA 2024 updated PM2.5 breakpoints + standard EPA breakpoints for PM10, O3, NO2, SO2, CO.
@@ -75,13 +76,35 @@ CO_PPM_BREAKPOINTS = [
 
 
 AQI_CATEGORIES = [
-    (0, 50, "Good", "#10b981", "Clean air; ideal for full natural ventilation and outdoor activity."),
-    (51, 100, "Moderate", "#f59e0b", "Acceptable air; sensitive respiratory groups should monitor symptoms."),
-    (101, 150, "Unhealthy for Sensitive Groups", "#f97316", "Children, seniors, and asthma/heart patients should limit prolonged outdoor exertion."),
-    (151, 200, "Unhealthy", "#ef4444", "Everyone may begin experiencing respiratory irritation; wear N95/FFP2 outdoors."),
-    (201, 300, "Very Unhealthy", "#a855f7", "Health alert: winter smog accumulation severe. Seal drafts and run indoor filtration."),
-    (301, 500, "Hazardous", "#be123c", "Emergency conditions: avoid outdoor exposure, suspend outdoor exercise, and run high-CADR filtration."),
+    (0, 50, "Good", "#34d399", "Clean air; ideal for full natural ventilation and outdoor activity."),
+    (51, 100, "Moderate", "#fbbf24", "Acceptable air; sensitive respiratory groups should monitor symptoms."),
+    (101, 150, "Unhealthy for Sensitive Groups", "#fb923c", "Children, seniors, and asthma/heart patients should limit prolonged outdoor exertion."),
+    (151, 200, "Unhealthy", "#f87171", "Everyone may begin experiencing respiratory irritation; wear N95/FFP2 outdoors."),
+    (201, 300, "Very Unhealthy", "#c084fc", "Health alert: winter smog accumulation severe. Seal drafts and run indoor filtration."),
+    (301, 500, "Hazardous", "#fb7185", "Emergency conditions: avoid outdoor exposure, suspend outdoor exercise, and run high-CADR filtration."),
 ]
+
+
+@dataclass(frozen=True)
+class PollutantSpec:
+    """Declarative specification for converting and indexing a single air pollutant."""
+
+    arg_name: str
+    pollutant: str
+    label: str
+    unit: str
+    breakpoints: list[tuple[float, float, int, int]]
+    convert: Callable[[float], float | int]
+
+
+POLLUTANT_SPECS: tuple[PollutantSpec, ...] = (
+    PollutantSpec("pm2_5_ugm3", "PM2.5", "Fine Particulate Matter", "µg/m³", PM25_BREAKPOINTS, lambda v: int(v * 10) / 10.0),
+    PollutantSpec("pm10_ugm3", "PM10", "Coarse Particulate Matter", "µg/m³", PM10_BREAKPOINTS, lambda v: int(v)),
+    PollutantSpec("o3_ugm3", "O3", "Ground-Level Ozone", "ppb", O3_8H_PPB_BREAKPOINTS, lambda v: int(v / 1.96)),
+    PollutantSpec("no2_ugm3", "NO2", "Nitrogen Dioxide", "ppb", NO2_1H_PPB_BREAKPOINTS, lambda v: int(v / 1.88)),
+    PollutantSpec("so2_ugm3", "SO2", "Sulfur Dioxide", "ppb", SO2_1H_PPB_BREAKPOINTS, lambda v: int(v / 2.62)),
+    PollutantSpec("co_ugm3", "CO", "Carbon Monoxide", "ppm", CO_PPM_BREAKPOINTS, lambda v: round(v / 1145.0, 1)),
+)
 
 
 def _linear_aqi(conc: float, breakpoints: list[tuple[float, float, int, int]]) -> tuple[int, dict[str, Any]]:
@@ -130,82 +153,29 @@ def calculate_aqi_from_pollutants(
     co_ugm3: float | None = None,
 ) -> dict[str, Any]:
     """Calculate US EPA AQI from raw pollutant concentrations (ug/m3)."""
+    inputs = {
+        "pm2_5_ugm3": pm2_5_ugm3,
+        "pm10_ugm3": pm10_ugm3,
+        "no2_ugm3": no2_ugm3,
+        "so2_ugm3": so2_ugm3,
+        "o3_ugm3": o3_ugm3,
+        "co_ugm3": co_ugm3,
+    }
     sub_indices: list[dict[str, Any]] = []
 
-    if pm2_5_ugm3 is not None:
-        c = int(pm2_5_ugm3 * 10) / 10.0  # EPA truncation to 0.1 ug/m3
-        aqi_val, meta = _linear_aqi(c, PM25_BREAKPOINTS)
+    for spec in POLLUTANT_SPECS:
+        raw = inputs[spec.arg_name]
+        if raw is None or not math.isfinite(raw):
+            continue
+        clamped = max(0.0, float(raw))
+        converted = spec.convert(clamped)
+        aqi_val, meta = _linear_aqi(converted, spec.breakpoints)
         sub_indices.append({
-            "pollutant": "PM2.5",
-            "label": "Fine Particulate Matter",
-            "raw_ugm3": round(pm2_5_ugm3, 1),
-            "converted_value": c,
-            "unit": "µg/m³",
-            "sub_aqi": aqi_val,
-            "formula": meta,
-        })
-
-    if pm10_ugm3 is not None:
-        c = int(pm10_ugm3)  # EPA truncation to integer
-        aqi_val, meta = _linear_aqi(c, PM10_BREAKPOINTS)
-        sub_indices.append({
-            "pollutant": "PM10",
-            "label": "Coarse Particulate Matter",
-            "raw_ugm3": round(pm10_ugm3, 1),
-            "converted_value": c,
-            "unit": "µg/m³",
-            "sub_aqi": aqi_val,
-            "formula": meta,
-        })
-
-    if o3_ugm3 is not None:
-        ppb = int(o3_ugm3 / 1.96)
-        aqi_val, meta = _linear_aqi(ppb, O3_8H_PPB_BREAKPOINTS)
-        sub_indices.append({
-            "pollutant": "O3",
-            "label": "Ground-Level Ozone",
-            "raw_ugm3": round(o3_ugm3, 1),
-            "converted_value": ppb,
-            "unit": "ppb",
-            "sub_aqi": aqi_val,
-            "formula": meta,
-        })
-
-    if no2_ugm3 is not None:
-        ppb = int(no2_ugm3 / 1.88)
-        aqi_val, meta = _linear_aqi(ppb, NO2_1H_PPB_BREAKPOINTS)
-        sub_indices.append({
-            "pollutant": "NO2",
-            "label": "Nitrogen Dioxide",
-            "raw_ugm3": round(no2_ugm3, 1),
-            "converted_value": ppb,
-            "unit": "ppb",
-            "sub_aqi": aqi_val,
-            "formula": meta,
-        })
-
-    if so2_ugm3 is not None:
-        ppb = int(so2_ugm3 / 2.62)
-        aqi_val, meta = _linear_aqi(ppb, SO2_1H_PPB_BREAKPOINTS)
-        sub_indices.append({
-            "pollutant": "SO2",
-            "label": "Sulfur Dioxide",
-            "raw_ugm3": round(so2_ugm3, 1),
-            "converted_value": ppb,
-            "unit": "ppb",
-            "sub_aqi": aqi_val,
-            "formula": meta,
-        })
-
-    if co_ugm3 is not None:
-        ppm = round(co_ugm3 / 1145.0, 1)
-        aqi_val, meta = _linear_aqi(ppm, CO_PPM_BREAKPOINTS)
-        sub_indices.append({
-            "pollutant": "CO",
-            "label": "Carbon Monoxide",
-            "raw_ugm3": round(co_ugm3, 1),
-            "converted_value": ppm,
-            "unit": "ppm",
+            "pollutant": spec.pollutant,
+            "label": spec.label,
+            "raw_ugm3": round(clamped, 1),
+            "converted_value": converted,
+            "unit": spec.unit,
             "sub_aqi": aqi_val,
             "formula": meta,
         })
@@ -214,19 +184,22 @@ def calculate_aqi_from_pollutants(
         return {
             "aqi": 0,
             "dominant_pollutant": "N/A",
+            "dominant_label": "N/A",
             "category": category_for_aqi(0),
             "sub_indices": [],
+            "cigarette_equivalent_per_day": 0.0,
         }
 
     dominant = max(sub_indices, key=lambda x: x["sub_aqi"])
     overall_aqi = dominant["sub_aqi"]
+    pm25_safe = max(0.0, float(pm2_5_ugm3)) if pm2_5_ugm3 is not None and math.isfinite(pm2_5_ugm3) else 0.0
     return {
         "aqi": overall_aqi,
         "dominant_pollutant": dominant["pollutant"],
         "dominant_label": dominant["label"],
         "category": category_for_aqi(overall_aqi),
         "sub_indices": sub_indices,
-        "cigarette_equivalent_per_day": round((pm2_5_ugm3 or 0.0) / 22.0, 2),
+        "cigarette_equivalent_per_day": round(pm25_safe / 22.0, 2),
     }
 
 
