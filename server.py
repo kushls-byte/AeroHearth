@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import urllib.parse
 import urllib.request
@@ -137,25 +138,38 @@ class AeroHearthHandler(SimpleHTTPRequestHandler):
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, directory=str(ROOT_DIR), **kwargs)
 
+    def end_headers(self) -> None:
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Referrer-Policy", "strict-origin-when-cross-origin")
+        self.send_header("Permissions-Policy", "geolocation=(self), camera=(), microphone=()")
+        super().end_headers()
+
     def _send_json(self, payload: Any, status: int = 200) -> None:
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
-        self.send_header("Access-Control-Allow-Origin", "*")
         self.end_headers()
         self.wfile.write(body)
 
     def _read_json_body(self) -> dict[str, Any]:
-        length = int(self.headers.get("Content-Length", "0"))
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+        except ValueError as exc:
+            raise ValueError("Invalid Content-Length header") from exc
         if length <= 0:
             return {}
+        if length > 1_048_576:
+            raise ValueError("Request payload too large")
         raw = self.rfile.read(length)
-        return json.loads(raw.decode("utf-8"))
+        data = json.loads(raw.decode("utf-8"))
+        if not isinstance(data, dict):
+            raise ValueError("Expected JSON object")
+        return data
 
     def do_OPTIONS(self) -> None:
         self.send_response(HTTPStatus.NO_CONTENT)
-        self.send_header("Access-Control-Allow-Origin", "*")
         self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
         self.send_header("Access-Control-Allow-Headers", "Content-Type, X-Gemini-Key")
         self.end_headers()
@@ -210,12 +224,17 @@ class AeroHearthHandler(SimpleHTTPRequestHandler):
             try:
                 lat = float(qs.get("lat", ["28.6139"])[0])
                 lon = float(qs.get("lon", ["77.2090"])[0])
-                city = qs.get("city", [""])[0]
-                country = qs.get("country", [""])[0]
+                if not (math.isfinite(lat) and math.isfinite(lon) and -90.0 <= lat <= 90.0 and -180.0 <= lon <= 180.0):
+                    self._send_json({"error": "Invalid latitude or longitude."}, status=400)
+                    return
+                city = qs.get("city", [""])[0][:120]
+                country = qs.get("country", [""])[0][:120]
                 data = fetch_realtime_aqi(lat, lon, city_name=city, country=country)
                 self._send_json(data)
-            except Exception as exc:
-                self._send_json({"error": f"Unable to fetch live telemetry from backend: {exc}"}, status=502)
+            except ValueError:
+                self._send_json({"error": "Invalid numeric coordinates."}, status=400)
+            except Exception:
+                self._send_json({"error": "Unable to fetch live telemetry from upstream provider."}, status=502)
             return
 
         super().do_GET()
