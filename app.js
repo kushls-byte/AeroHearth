@@ -143,6 +143,23 @@ const els = {
 let lastFocusedBeforeModal = null;
 let locationAbortController = null;
 let locationRequestSeq = 0;
+let geocodeAbortController = null;
+let geocodeTimer = null;
+let planRequestSeq = 0;
+
+/**
+ * Fetch JSON with optional AbortSignal and timeout protection.
+ */
+async function fetchJson(url, signal = null, timeoutMs = 8000) {
+  const timeoutSignal = AbortSignal.timeout ? AbortSignal.timeout(timeoutMs) : undefined;
+  const combinedSignal =
+    signal && timeoutSignal && AbortSignal.any
+      ? AbortSignal.any([signal, timeoutSignal])
+      : signal || timeoutSignal;
+  const resp = await fetch(url, { signal: combinedSignal });
+  if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+  return await resp.json();
+}
 
 function setBackgroundInert(isInert) {
   for (const tag of ["header", "main", "footer"]) {
@@ -180,12 +197,9 @@ function updateAiBadge(mode) {
 
 async function loadCities() {
   try {
-    const resp = await fetch("/api/cities");
-    if (resp.ok) {
-      const data = await resp.json();
-      if (Array.isArray(data.cities) && data.cities.length) {
-        state.cities = data.cities;
-      }
+    const data = await fetchJson("/api/cities", null, 4000);
+    if (Array.isArray(data.cities) && data.cities.length) {
+      state.cities = data.cities;
     }
   } catch {
     // Keep FALLBACK_CITIES
@@ -193,47 +207,44 @@ async function loadCities() {
   renderCityList("");
 }
 
-let geocodeTimer = null;
+async function fetchGeocodeResults(query, signal) {
+  try {
+    const d = await fetchJson(`/api/geocode?q=${encodeURIComponent(query)}`, signal, 6000);
+    if (Array.isArray(d.results) && d.results.length) return d.results;
+  } catch (err) {
+    if (err?.name === "AbortError") throw err;
+  }
+
+  const params = new URLSearchParams({ name: query, count: "10", language: "en", format: "json" });
+  const direct = await fetchJson(`https://geocoding-api.open-meteo.com/v1/search?${params}`, signal, 6000);
+  return (direct.results || []).map((r) => ({
+    name: r.name || "",
+    country: r.country || "",
+    region: r.admin1 || "",
+    lat: r.latitude,
+    lon: r.longitude,
+  }));
+}
+
 function handleCitySearch(query) {
   renderCityList(query);
   clearTimeout(geocodeTimer);
+  if (geocodeAbortController) geocodeAbortController.abort();
+
   const trimmed = query.trim();
   if (trimmed.length < 2) {
     state.remoteResults = [];
     return;
   }
+
   geocodeTimer = setTimeout(async () => {
+    geocodeAbortController = new AbortController();
+    const { signal } = geocodeAbortController;
     try {
-      let results = [];
-      const resp = await fetch(`/api/geocode?q=${encodeURIComponent(trimmed)}`);
-      if (resp.ok) {
-        const d = await resp.json();
-        results = d.results || [];
-      } else {
-        throw new Error("Local geocode unavailable");
-      }
-      if (!results.length) throw new Error("Try direct Open-Meteo geocode");
-      state.remoteResults = results;
+      state.remoteResults = await fetchGeocodeResults(trimmed, signal);
       renderCityList(trimmed);
     } catch {
-      try {
-        const direct = await fetch(
-          `https://geocoding-api.open-meteo.com/v1/search?name=${encodeURIComponent(trimmed)}&count=10&language=en&format=json`
-        );
-        if (direct.ok) {
-          const d = await direct.json();
-          state.remoteResults = (d.results || []).map((r) => ({
-            name: r.name || "",
-            country: r.country || "",
-            region: r.admin1 || "",
-            lat: r.latitude,
-            lon: r.longitude,
-          }));
-          renderCityList(trimmed);
-        }
-      } catch {
-        // Offline search uses curated list only
-      }
+      // Aborted or offline -> curated list remains shown
     }
   }, 280);
 }
@@ -260,7 +271,7 @@ function renderCityList(query) {
 
   els.cityList.innerHTML = "";
   if (!merged.length) {
-    els.cityList.innerHTML = `<div class="city-option"><small>No matching city found. Try another spelling.</small></div>`;
+    els.cityList.innerHTML = `<div class="city-option" role="status"><small>No matching city found. Try another spelling.</small></div>`;
     return;
   }
 
@@ -287,17 +298,17 @@ function renderCityList(query) {
 
 async function reverseGeocode(lat, lon) {
   try {
-    const resp = await fetch(
-      `https://api.bigdatacloud.net/data/reverse-geocode-client?latitude=${lat}&longitude=${lon}&localityLanguage=en`
-    );
-    if (resp.ok) {
-      const data = await resp.json();
-      const city = data.city || data.locality || data.principalSubdivision || "";
-      const country = data.countryName || "";
-      if (city) return { city, country };
-    }
+    const params = new URLSearchParams({
+      latitude: String(lat),
+      longitude: String(lon),
+      localityLanguage: "en",
+    });
+    const data = await fetchJson(`https://api.bigdatacloud.net/data/reverse-geocode-client?${params}`, null, 6000);
+    const city = data.city || data.locality || data.principalSubdivision || "";
+    const country = data.countryName || "";
+    if (city) return { city, country };
   } catch {
-    // fallback
+    // fallback to coordinate label
   }
   return { city: `Detected Location (${lat.toFixed(2)}, ${lon.toFixed(2)})`, country: "" };
 }
@@ -372,37 +383,42 @@ async function selectLocation(lat, lon, cityName, country = "", sourceLabel = "S
 }
 
 function renderTelemetry(data) {
-  const calc = data.aqi_calc;
-  const aqi = calc.aqi;
-  const color = calc.category.color;
-  document.documentElement.style.setProperty("--aqi-color", color);
+  const calc = data?.aqi_calc || {};
+  const category = calc.category || { label: "Unknown", color: "#34d399", summary: "" };
+  const aqi = Number(calc.aqi) || 0;
+  document.documentElement.style.setProperty("--aqi-color", category.color || "#34d399");
 
-  const cityTitle = data.location.country ? `${data.location.city}, ${data.location.country}` : data.location.city;
+  const loc = data?.location || {};
+  const weather = data?.weather || {};
+  const inversion = data?.inversion || { level: "Unknown", score: 0, reasons: [] };
+  const bestWin = data?.best_window || { label: "--", pm2_5: 0 };
+
+  const cityTitle = loc.country ? `${loc.city}, ${loc.country}` : (loc.city || "Selected Location");
   els.heroCityHeading.textContent = cityTitle;
-  els.aqiCategoryPill.textContent = calc.category.label;
+  els.aqiCategoryPill.textContent = category.label;
   els.aqiValueDisplay.textContent = aqi;
-  els.dominantPollutantVal.textContent = `${calc.dominant_pollutant} (${calc.dominant_label})`;
-  els.inversionRiskVal.textContent = `${data.inversion.level} (${data.inversion.score}/100)`;
-  els.bestWindowVal.textContent = `${data.best_window.label} (~${data.best_window.pm2_5} µg/m³)`;
-  els.cigEquivVal.textContent = `${calc.cigarette_equivalent_per_day} cig/day`;
-  els.aqiSummaryText.textContent = calc.category.summary;
+  els.dominantPollutantVal.textContent = `${calc.dominant_pollutant || "N/A"} (${calc.dominant_label || "N/A"})`;
+  els.inversionRiskVal.textContent = `${inversion.level} (${inversion.score}/100)`;
+  els.bestWindowVal.textContent = `${bestWin.label} (~${bestWin.pm2_5} µg/m³)`;
+  els.cigEquivVal.textContent = `${calc.cigarette_equivalent_per_day ?? 0} cig/day`;
+  els.aqiSummaryText.textContent = category.summary || "";
 
   // Radial gauge animation (circumference = 2 * pi * 76 = 477.52)
   const pct = Math.min(aqi / 350, 1);
   els.gaugeProgressCircle.style.strokeDashoffset = (477.52 * (1 - pct)).toFixed(1);
 
-  els.wxTemp.textContent = data.weather.temperature_c != null ? `${data.weather.temperature_c}°C` : "--";
-  els.wxHumidity.textContent = data.weather.humidity_pct != null ? `${data.weather.humidity_pct}%` : "--";
-  els.wxWind.textContent = data.weather.wind_kmh != null ? `${data.weather.wind_kmh} km/h` : "--";
+  els.wxTemp.textContent = weather.temperature_c != null ? `${weather.temperature_c}°C` : "--";
+  els.wxHumidity.textContent = weather.humidity_pct != null ? `${weather.humidity_pct}%` : "--";
+  els.wxWind.textContent = weather.wind_kmh != null ? `${weather.wind_kmh} km/h` : "--";
   els.providerAqi.textContent = data.provider_reported?.us_aqi ?? "--";
-  els.telemetryTimestamp.textContent = data.weather.observed_at ? `Observed: ${data.weather.observed_at}` : "";
+  els.telemetryTimestamp.textContent = weather.observed_at ? `Observed: ${weather.observed_at}` : "";
   els.dataSourceTag.textContent = data.source === "open-meteo-realtime" ? "Open-Meteo + EPA Engine" : "Open-Meteo Direct";
   els.chatContextSubtitle.textContent = `Synced to ${cityTitle} · AQI ${aqi}`;
 
   // Pollutant Grid + Formula Drawer
   els.pollutantGrid.innerHTML = "";
   els.formulaBreakdownContent.innerHTML = "";
-  for (const sub of calc.sub_indices) {
+  for (const sub of calc.sub_indices || []) {
     const subAqi = Number(sub.sub_aqi) || 0;
     const subColor = subAqi > 150 ? "#f87171" : subAqi > 100 ? "#fb923c" : subAqi > 50 ? "#fbbf24" : "#34d399";
     const fillPct = Math.min(100, Math.round((subAqi / 300) * 100));
@@ -458,11 +474,14 @@ function renderForecastChart(series, bestWindow) {
   const linePath = pts.map((p, i) => `${i === 0 ? "M" : "L"} ${p.x.toFixed(1)} ${p.y.toFixed(1)}`).join(" ");
   const areaPath = `${linePath} L ${pts[pts.length - 1].x.toFixed(1)} ${h - padY} L ${pts[0].x.toFixed(1)} ${h - padY} Z`;
 
-  // Highlight best ventilation window
+  // Highlight best ventilation window only when matched in the series
   const startHour = (bestWindow?.label || "").split("–")[0]?.trim();
-  const winIdx = Math.max(0, pts.findIndex((p) => p.hour === startHour));
-  const winX = pts[winIdx]?.x ?? padX;
+  const matchedIdx = pts.findIndex((p) => p.hour === startHour);
   const winW = Math.max(stepX * 2, 28);
+  const bestWindowHighlight =
+    matchedIdx >= 0
+      ? `<rect x="${pts[matchedIdx].x.toFixed(1)}" y="${padY - 4}" width="${winW.toFixed(1)}" height="${h - padY * 2 + 4}" rx="6" fill="rgba(52,211,153,0.18)" stroke="rgba(52,211,153,0.5)" stroke-dasharray="3 3" />`
+      : "";
 
   const labels = [0, 6, 12, 18, pts.length - 1]
     .filter((idx, i, arr) => idx < pts.length && arr.indexOf(idx) === i)
@@ -479,7 +498,7 @@ function renderForecastChart(series, bestWindow) {
           <stop offset="100%" stop-color="var(--aqi-color)" stop-opacity="0.02" />
         </linearGradient>
       </defs>
-      <rect x="${winX.toFixed(1)}" y="${padY - 4}" width="${winW.toFixed(1)}" height="${h - padY * 2 + 4}" rx="6" fill="rgba(52,211,153,0.18)" stroke="rgba(52,211,153,0.5)" stroke-dasharray="3 3" />
+      ${bestWindowHighlight}
       <path d="${areaPath}" fill="url(#pmGrad)" />
       <path d="${linePath}" fill="none" stroke="var(--aqi-color)" stroke-width="2.5" />
       ${pts.map((p) => `<circle cx="${p.x.toFixed(1)}" cy="${p.y.toFixed(1)}" r="2.5" fill="#ecf6f7"><title>${escapeHtml(p.hour)}: ${Number(p.pm2_5)} µg/m³ PM2.5</title></circle>`).join("")}
@@ -491,24 +510,30 @@ function renderForecastChart(series, bestWindow) {
 
 async function runAiOptimization() {
   if (!state.aqiData) return;
+  const reqId = ++planRequestSeq;
   els.optimizeAiBtn.disabled = true;
   els.optimizeAiBtn.textContent = "✦ Optimizing...";
 
   try {
     const plan = await optimizePlanClient(state.aqiData, state.profile, state.geminiKey);
+    if (reqId !== planRequestSeq) return;
     state.plan = plan;
     updateAiBadge(plan.mode);
     renderPlan(plan);
   } finally {
-    els.optimizeAiBtn.disabled = false;
-    els.optimizeAiBtn.textContent = "✦ Optimize My Plan with GenAI";
+    if (reqId === planRequestSeq) {
+      els.optimizeAiBtn.disabled = false;
+      els.optimizeAiBtn.textContent = "✦ Optimize My Plan with GenAI";
+    }
   }
 }
 
 function renderPlan(plan) {
+  if (!plan || typeof plan !== "object") return;
   els.aiHeadlineText.textContent = plan.headline || "";
 
   els.routinesTimeline.innerHTML = (plan.routines || [])
+    .filter(Boolean)
     .map(
       (r) => `
       <div class="routine-item">
@@ -524,6 +549,7 @@ function renderPlan(plan) {
     .join("");
 
   els.iaqHacksGrid.innerHTML = (plan.iaq_hacks || [])
+    .filter(Boolean)
     .map(
       (h) => `
       <div class="hack-card ${h.featured ? "featured" : ""}">
@@ -539,6 +565,7 @@ function renderPlan(plan) {
     .join("");
 
   els.aiAlternativesGrid.innerHTML = (plan.alternatives || [])
+    .filter(Boolean)
     .map(
       (a) => `
       <div class="hack-card">
@@ -556,17 +583,18 @@ function renderPlan(plan) {
 }
 
 function updateCorsiCalculator() {
-  const area = Number(els.roomAreaSlider.value);
-  const cfm = Number(els.fanSpeedSelect.value);
+  const area = Number(els.roomAreaSlider.value) || 220;
+  const cfm = Number(els.fanSpeedSelect.value) || 450;
   const ceilingFt = 9;
-  const volCuFt = area * ceilingFt;
+  const volCuFt = Math.max(1, area * ceilingFt);
   const ach = (cfm * 60) / volCuFt;
   const dropFactor = Math.min(0.84, 0.45 + ach * 0.045);
   const outdoorPm = state.aqiData?.pollutants?.pm2_5 ?? 45;
   const estIndoor = Math.max(3, outdoorPm * 0.65 * (1 - dropFactor));
 
   els.roomAreaVal.textContent = area;
-  els.fanSpeedLabel.textContent = els.fanSpeedSelect.options[els.fanSpeedSelect.selectedIndex].text;
+  const selectedOpt = els.fanSpeedSelect.options[els.fanSpeedSelect.selectedIndex];
+  els.fanSpeedLabel.textContent = selectedOpt ? selectedOpt.text : `${cfm} CFM`;
   els.achOutput.textContent = `${ach.toFixed(1)} ACH`;
   els.indoorPmOutput.textContent = `${estIndoor.toFixed(1)} µg/m³`;
   els.pmDropOutput.textContent = `-${Math.round(dropFactor * 100)}%`;
@@ -681,7 +709,27 @@ function skipLocationPrompt() {
   selectLocation(28.6139, 77.2090, "New Delhi", "India", "Initial Selection");
 }
 
-function wireEvents() {
+function setViewMode(isCommunity) {
+  state.profile.community_mode = isCommunity;
+  els.familyModeBtn.classList.toggle("active", !isCommunity);
+  els.familyModeBtn.setAttribute("aria-pressed", String(!isCommunity));
+  els.communityModeBtn.classList.toggle("active", isCommunity);
+  els.communityModeBtn.setAttribute("aria-pressed", String(isCommunity));
+  if (isCommunity) activateTab(document.getElementById("tab-btn-community"));
+  runAiOptimization();
+}
+
+function applyGeminiKey(rawKey) {
+  state.geminiKey = rawKey.trim();
+  if (state.geminiKey) sessionStorage.setItem("aerohearth_gemini_key", state.geminiKey);
+  else sessionStorage.removeItem("aerohearth_gemini_key");
+  els.geminiKeyInput.value = state.geminiKey;
+  closeModal(els.aiSettingsModal);
+  updateAiBadge(state.geminiKey ? "gemini_live" : "local_optimizer");
+  runAiOptimization();
+}
+
+function wireLocationControls() {
   els.grantLocationBtn.addEventListener("click", requestUserLocation);
   els.locateMeBtn.addEventListener("click", requestUserLocation);
   els.skipLocationBtn.addEventListener("click", skipLocationPrompt);
@@ -699,19 +747,6 @@ function wireEvents() {
     }
   });
 
-  document.addEventListener("keydown", (e) => {
-    if (e.key !== "Escape") return;
-    if (!els.aiSettingsModal.classList.contains("hidden")) {
-      closeModal(els.aiSettingsModal);
-    } else if (!els.locationModal.classList.contains("hidden")) {
-      skipLocationPrompt();
-    } else if (!els.cityDropdown.classList.contains("hidden")) {
-      els.cityDropdown.classList.add("hidden");
-      els.cityTriggerBtn.setAttribute("aria-expanded", "false");
-      els.cityTriggerBtn.focus();
-    }
-  });
-
   els.citySearchInput.addEventListener("input", (e) => handleCitySearch(e.target.value));
 
   els.toggleFormulaBtn.addEventListener("click", () => {
@@ -721,27 +756,12 @@ function wireEvents() {
       ? "▾ Show Automatic AQI Calculation Breakdown"
       : "▴ Hide Automatic AQI Calculation Breakdown";
   });
+}
 
-  // Family vs Community mode
-  els.familyModeBtn.addEventListener("click", () => {
-    state.profile.community_mode = false;
-    els.familyModeBtn.classList.add("active");
-    els.familyModeBtn.setAttribute("aria-pressed", "true");
-    els.communityModeBtn.classList.remove("active");
-    els.communityModeBtn.setAttribute("aria-pressed", "false");
-    runAiOptimization();
-  });
-  els.communityModeBtn.addEventListener("click", () => {
-    state.profile.community_mode = true;
-    els.communityModeBtn.classList.add("active");
-    els.communityModeBtn.setAttribute("aria-pressed", "true");
-    els.familyModeBtn.classList.remove("active");
-    els.familyModeBtn.setAttribute("aria-pressed", "false");
-    activateTab(document.getElementById("tab-btn-community"));
-    runAiOptimization();
-  });
+function wireProfileControls() {
+  els.familyModeBtn.addEventListener("click", () => setViewMode(false));
+  els.communityModeBtn.addEventListener("click", () => setViewMode(true));
 
-  // Profile toggles
   document.querySelectorAll(".toggle-chip").forEach((chip) => {
     chip.addEventListener("click", () => {
       const key = chip.dataset.profile;
@@ -762,29 +782,28 @@ function wireEvents() {
   });
 
   els.optimizeAiBtn.addEventListener("click", runAiOptimization);
+}
 
-  // Tabs + WAI-ARIA arrow key navigation
+function wireTabsAndCalculators() {
   const tabsBar = document.querySelector(".tabs-bar");
   const tabBtns = Array.from(document.querySelectorAll(".tab-btn"));
-  tabBtns.forEach((btn) => {
-    btn.addEventListener("click", () => activateTab(btn));
-  });
+  tabBtns.forEach((btn) => btn.addEventListener("click", () => activateTab(btn)));
   tabsBar.addEventListener("keydown", (e) => {
     const idx = tabBtns.indexOf(document.activeElement);
     if (idx === -1) return;
-    let nextIdx = null;
-    if (e.key === "ArrowRight") nextIdx = (idx + 1) % tabBtns.length;
-    else if (e.key === "ArrowLeft") nextIdx = (idx - 1 + tabBtns.length) % tabBtns.length;
-    else if (e.key === "Home") nextIdx = 0;
-    else if (e.key === "End") nextIdx = tabBtns.length - 1;
-    if (nextIdx !== null) {
-      e.preventDefault();
-      activateTab(tabBtns[nextIdx]);
-      tabBtns[nextIdx].focus();
-    }
+    const keyMap = {
+      ArrowRight: (idx + 1) % tabBtns.length,
+      ArrowLeft: (idx - 1 + tabBtns.length) % tabBtns.length,
+      Home: 0,
+      End: tabBtns.length - 1,
+    };
+    if (keyMap[e.key] == null) return;
+    e.preventDefault();
+    const nextBtn = tabBtns[keyMap[e.key]];
+    activateTab(nextBtn);
+    nextBtn.focus();
   });
 
-  // Sustainable Swaps event delegation (avoids DOM rebuild on toggle)
   els.sustainableSwapsList.addEventListener("click", (e) => {
     const row = e.target.closest(".swap-row");
     if (!row) return;
@@ -799,7 +818,6 @@ function wireEvents() {
     updateImpactSimulator();
   });
 
-  // Calculators & copy
   els.roomAreaSlider.addEventListener("input", updateCorsiCalculator);
   els.fanSpeedSelect.addEventListener("change", updateCorsiCalculator);
   els.communityScaleSlider.addEventListener("input", (e) => {
@@ -816,8 +834,22 @@ function wireEvents() {
       els.copyBulletinBtn.textContent = "Select & Copy Manually";
     }
   });
+}
 
-  // Gemini Settings Modal
+function wireModalsAndChat() {
+  document.addEventListener("keydown", (e) => {
+    if (e.key !== "Escape") return;
+    if (!els.aiSettingsModal.classList.contains("hidden")) {
+      closeModal(els.aiSettingsModal);
+    } else if (!els.locationModal.classList.contains("hidden")) {
+      skipLocationPrompt();
+    } else if (!els.cityDropdown.classList.contains("hidden")) {
+      els.cityDropdown.classList.add("hidden");
+      els.cityTriggerBtn.setAttribute("aria-expanded", "false");
+      els.cityTriggerBtn.focus();
+    }
+  });
+
   els.openAiSettingsBtn.addEventListener("click", () => {
     els.geminiKeyInput.value = state.geminiKey;
     openModal(els.aiSettingsModal, els.geminiKeyInput);
@@ -826,33 +858,20 @@ function wireEvents() {
   els.aiSettingsModal.addEventListener("click", (e) => {
     if (e.target === els.aiSettingsModal) closeModal(els.aiSettingsModal);
   });
-  els.saveGeminiKeyBtn.addEventListener("click", () => {
-    state.geminiKey = els.geminiKeyInput.value.trim();
-    if (state.geminiKey) sessionStorage.setItem("aerohearth_gemini_key", state.geminiKey);
-    else sessionStorage.removeItem("aerohearth_gemini_key");
-    closeModal(els.aiSettingsModal);
-    updateAiBadge(state.geminiKey ? "gemini_live" : "local_optimizer");
-    runAiOptimization();
-  });
-  els.clearGeminiKeyBtn.addEventListener("click", () => {
-    state.geminiKey = "";
-    sessionStorage.removeItem("aerohearth_gemini_key");
-    els.geminiKeyInput.value = "";
-    closeModal(els.aiSettingsModal);
-    updateAiBadge("local_optimizer");
-    runAiOptimization();
-  });
+  els.saveGeminiKeyBtn.addEventListener("click", () => applyGeminiKey(els.geminiKeyInput.value));
+  els.clearGeminiKeyBtn.addEventListener("click", () => applyGeminiKey(""));
 
-  // Chat
   els.chatForm.addEventListener("submit", (e) => {
     e.preventDefault();
     sendChatMessage(els.chatInput.value);
   });
-  document.querySelectorAll(".prompt-chip").forEach((chip) => {
-    chip.addEventListener("click", () => sendChatMessage(chip.dataset.prompt));
+  document.getElementById("quickPrompts").addEventListener("click", (e) => {
+    const chip = e.target.closest(".prompt-chip");
+    if (chip) sendChatMessage(chip.dataset.prompt);
   });
+}
 
-  // Export/Print & PWA Install
+function wirePwaAndExport() {
   els.printReportBtn.addEventListener("click", () => window.print());
   let deferredInstallPrompt = null;
   window.addEventListener("beforeinstallprompt", (e) => {
@@ -870,6 +889,14 @@ function wireEvents() {
   if ("serviceWorker" in navigator) {
     navigator.serviceWorker.register("./sw.js").catch(() => {});
   }
+}
+
+function wireEvents() {
+  wireLocationControls();
+  wireProfileControls();
+  wireTabsAndCalculators();
+  wireModalsAndChat();
+  wirePwaAndExport();
 }
 
 async function init() {
