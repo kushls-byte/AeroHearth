@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import concurrent.futures
 import json
 import math
 import os
@@ -45,8 +46,11 @@ def fetch_realtime_aqi(lat: float, lon: float, city_name: str = "", country: str
         "&forecast_days=2&timezone=auto"
     )
 
-    aq_raw = _fetch_json(aq_url)
-    wx_raw = _fetch_json(wx_url)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        aq_future = pool.submit(_fetch_json, aq_url)
+        wx_future = pool.submit(_fetch_json, wx_url)
+        aq_raw = aq_future.result()
+        wx_raw = wx_future.result()
 
     cur_aq = aq_raw.get("current", {})
     cur_wx = wx_raw.get("current", {})
@@ -101,7 +105,8 @@ def fetch_realtime_aqi(lat: float, lon: float, city_name: str = "", country: str
         })
 
     valid_hours = [item for item in forecast_24h if item["pm2_5"] is not None]
-    best_window = {"label": "13:00 – 15:00", "pm2_5": pollutants["pm2_5"] or 0}
+    baseline_pm = pollutants["pm2_5"] if pollutants["pm2_5"] is not None else 0
+    best_window = {"label": "13:00 – 15:00", "pm2_5": baseline_pm}
     if len(valid_hours) >= 3:
         best_slice = min(
             (valid_hours[i : i + 2] for i in range(len(valid_hours) - 1)),
@@ -163,6 +168,8 @@ class AeroHearthHandler(SimpleHTTPRequestHandler):
         if length > 1_048_576:
             raise ValueError("Request payload too large")
         raw = self.rfile.read(length)
+        if len(raw) != length:
+            raise ValueError("Incomplete request body")
         data = json.loads(raw.decode("utf-8"))
         if not isinstance(data, dict):
             raise ValueError("Expected JSON object")
@@ -195,7 +202,7 @@ class AeroHearthHandler(SimpleHTTPRequestHandler):
             return
 
         if parsed.path == "/api/geocode":
-            query = (qs.get("q", [""])[0]).strip()
+            query = (qs.get("q", [""])[0]).strip()[:100]
             if len(query) < 2:
                 self._send_json({"results": []})
                 return
@@ -216,8 +223,8 @@ class AeroHearthHandler(SimpleHTTPRequestHandler):
                     for r in (data.get("results") or [])
                 ]
                 self._send_json({"results": results})
-            except Exception as exc:
-                self._send_json({"results": [], "error": str(exc)}, status=502)
+            except Exception:
+                self._send_json({"results": [], "error": "Geocoding service temporarily unavailable."}, status=502)
             return
 
         if parsed.path == "/api/aqi":
@@ -241,37 +248,42 @@ class AeroHearthHandler(SimpleHTTPRequestHandler):
 
     def do_POST(self) -> None:
         parsed = urllib.parse.urlparse(self.path)
+        if parsed.path not in ("/api/ai/optimize", "/api/ai/chat"):
+            self._send_json({"error": "Not found"}, status=404)
+            return
+
         gemini_key = self.headers.get("X-Gemini-Key", "").strip()
+        try:
+            body = self._read_json_body()
+        except (ValueError, UnicodeDecodeError, json.JSONDecodeError):
+            self._send_json({"error": "Invalid JSON request body."}, status=400)
+            return
+
+        aqi_data = body.get("aqi_data") if isinstance(body.get("aqi_data"), dict) else {}
+        profile = body.get("profile") if isinstance(body.get("profile"), dict) else {}
 
         if parsed.path == "/api/ai/optimize":
-            try:
-                body = self._read_json_body()
-                result = optimize_with_ai(
-                    aqi_data=body.get("aqi_data", {}),
-                    profile=body.get("profile", {}),
-                    api_key=gemini_key or None,
-                )
-                self._send_json(result)
-            except Exception as exc:
-                self._send_json({"error": str(exc)}, status=400)
+            result = optimize_with_ai(
+                aqi_data=aqi_data,
+                profile=profile,
+                api_key=gemini_key or None,
+            )
+            self._send_json(result)
             return
 
-        if parsed.path == "/api/ai/chat":
-            try:
-                body = self._read_json_body()
-                result = chat_with_ai(
-                    message=body.get("message", ""),
-                    aqi_data=body.get("aqi_data", {}),
-                    profile=body.get("profile", {}),
-                    history=body.get("history", []),
-                    api_key=gemini_key or None,
-                )
-                self._send_json(result)
-            except Exception as exc:
-                self._send_json({"error": str(exc)}, status=400)
+        message = body.get("message", "")
+        history = body.get("history") if isinstance(body.get("history"), list) else []
+        if not isinstance(message, str):
+            self._send_json({"error": "Invalid message field."}, status=400)
             return
-
-        self._send_json({"error": "Not found"}, status=404)
+        result = chat_with_ai(
+            message=message,
+            aqi_data=aqi_data,
+            profile=profile,
+            history=history,
+            api_key=gemini_key or None,
+        )
+        self._send_json(result)
 
 
 def run_server(host: str = "127.0.0.1", port: int = 8765) -> None:
