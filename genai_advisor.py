@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import os
-import urllib.error
+import re
 import urllib.request
 from typing import Any
 
@@ -41,9 +41,12 @@ def _call_gemini(prompt: str, api_key: str, response_mime_type: str = "applicati
         payload["generationConfig"]["responseMimeType"] = response_mime_type
 
     req = urllib.request.Request(
-        f"{GEMINI_ENDPOINT}?key={api_key}",
+        GEMINI_ENDPOINT,
         data=json.dumps(payload).encode("utf-8"),
-        headers={"Content-Type": "application/json"},
+        headers={
+            "Content-Type": "application/json",
+            "x-goog-api-key": api_key,
+        },
         method="POST",
     )
     with urllib.request.urlopen(req, timeout=20) as resp:
@@ -59,6 +62,48 @@ def _call_gemini(prompt: str, api_key: str, response_mime_type: str = "applicati
     return text
 
 
+def _normalize_items(
+    items: Any,
+    required_keys: tuple[str, ...],
+    fallback_items: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Keep only valid dict items containing non-empty string values for required keys."""
+    if not isinstance(items, list):
+        return fallback_items
+    valid = [
+        item
+        for item in items
+        if isinstance(item, dict)
+        and all(isinstance(item.get(k), str) and item.get(k, "").strip() for k in required_keys)
+    ]
+    return valid or fallback_items
+
+
+def _parse_and_validate_plan(raw_text: str, fallback: dict[str, Any]) -> dict[str, Any]:
+    """Parse Gemini JSON (stripping optional markdown fences) and backfill missing fields."""
+    cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw_text.strip(), flags=re.IGNORECASE)
+    parsed = json.loads(cleaned)
+    if not isinstance(parsed, dict):
+        raise ValueError("Expected JSON object from Gemini response.")
+
+    headline = parsed.get("headline")
+    bulletin = parsed.get("community_bulletin")
+    return {
+        "mode": "gemini_live",
+        "headline": headline if isinstance(headline, str) and headline.strip() else fallback["headline"],
+        "routines": _normalize_items(
+            parsed.get("routines"), ("time", "title", "action", "emission_saving"), fallback["routines"]
+        ),
+        "iaq_hacks": _normalize_items(
+            parsed.get("iaq_hacks"), ("title", "cost", "impact_badge", "why", "steps"), fallback["iaq_hacks"]
+        ),
+        "alternatives": _normalize_items(
+            parsed.get("alternatives"), ("swap", "personal_impact", "community_impact"), fallback["alternatives"]
+        ),
+        "community_bulletin": bulletin if isinstance(bulletin, str) and bulletin.strip() else fallback["community_bulletin"],
+    }
+
+
 def synthesize_local_plan(aqi_data: dict[str, Any], profile: dict[str, Any]) -> dict[str, Any]:
     """Science-grounded local synthesis tailored to real-time AQI, inversion, and family lifestyle."""
     calc = aqi_data.get("aqi_calc", {})
@@ -71,7 +116,9 @@ def synthesize_local_plan(aqi_data: dict[str, Any], profile: dict[str, Any]) -> 
     temp_c = weather.get("temperature_c", 11.0)
     wind_kmh = weather.get("wind_kmh", 7.5)
     inversion = aqi_data.get("inversion", {})
-    best_win = aqi_data.get("best_window", {"label": "13:00 – 15:00", "pm2_5": round(pm25 * 0.72, 1)})
+    best_win = aqi_data.get("best_window") or {}
+    best_label = best_win.get("label") or "13:00 – 15:00"
+    best_pm25 = best_win.get("pm2_5", round(pm25 * 0.72, 1))
     city = aqi_data.get("location", {}).get("city", "your city")
 
     sensitive = bool(profile.get("has_children") or profile.get("has_seniors") or profile.get("respiratory_sensitivity"))
@@ -97,10 +144,10 @@ def synthesize_local_plan(aqi_data: dict[str, Any], profile: dict[str, Any]) -> 
             "tag": "Peak Smog Window",
         },
         {
-            "time": best_win.get("label", "13:00 – 15:00"),
+            "time": best_label,
             "title": "Smart Cross-Ventilation & Errand Window",
             "action": (
-                f"Solar warming lifts the boundary layer (est. PM2.5 dips to ~{best_win.get('pm2_5', round(pm25 * 0.75, 1))} µg/m³). "
+                f"Solar warming lifts the boundary layer (est. PM2.5 dips to ~{best_pm25} µg/m³). "
                 + ("Open opposite windows for 15–20 min only if indoor CO₂ feels stuffy, then close and filter." if severe else "Open opposite windows for 25–30 minutes to flush indoor CO₂ & cooking NO₂, and bundle outdoor errands now.")
             ),
             "emission_saving": "Cuts mechanical AC/fan runtime while keeping indoor PM2.5 infiltration 30% lower than morning airing.",
@@ -197,7 +244,7 @@ def synthesize_local_plan(aqi_data: dict[str, Any], profile: dict[str, Any]) -> 
     bulletin = (
         f"[AeroHearth Community Clean-Air Alert — {city}]\n"
         f"Live US EPA AQI: {aqi} ({calc.get('category', {}).get('label', '')}) | Dominant: {dominant} | Inversion: {inversion.get('level', '')}\n"
-        f"• Best Ventilation Window: {best_win.get('label', '13:00–15:00')} (est. PM2.5 ~{best_win.get('pm2_5', round(pm25 * 0.75, 1))} µg/m³)\n"
+        f"• Best Ventilation Window: {best_label} (est. PM2.5 ~{best_pm25} µg/m³)\n"
         f"• Family & School Guidance: {'Move PE/recess indoors; N95/FFP2 recommended for commutes.' if severe else 'Limit strenuous outdoor exertion for sensitive groups during morning/evening peaks.'}\n"
         f"• 3 Collective Neighborhood Actions Today: (1) Carpool or use transit for school/office runs, (2) Zero trash/leaf burning & report open fires, (3) Check on elderly neighbors & share DIY MERV-13 filter builds."
     )
@@ -214,9 +261,11 @@ def synthesize_local_plan(aqi_data: dict[str, Any], profile: dict[str, Any]) -> 
 
 
 def optimize_with_ai(aqi_data: dict[str, Any], profile: dict[str, Any], api_key: str | None = None) -> dict[str, Any]:
+    """Generate a personalized winter-smog action plan via Gemini 2.5 Flash or local fallback."""
+    fallback = synthesize_local_plan(aqi_data, profile)
     key = (api_key or os.environ.get("GEMINI_API_KEY") or "").strip()
     if not key:
-        return synthesize_local_plan(aqi_data, profile)
+        return fallback
 
     context = _build_context_summary(aqi_data, profile)
     prompt = (
@@ -237,12 +286,9 @@ def optimize_with_ai(aqi_data: dict[str, Any], profile: dict[str, Any], api_key:
 
     try:
         raw = _call_gemini(prompt, key, response_mime_type="application/json")
-        parsed = json.loads(raw)
-        parsed["mode"] = "gemini_live"
-        return parsed
-    except Exception as exc:
-        fallback = synthesize_local_plan(aqi_data, profile)
-        fallback["gemini_error"] = str(exc)
+        return _parse_and_validate_plan(raw, fallback)
+    except Exception:
+        fallback["gemini_error"] = "Gemini API unavailable; using local synthesizer."
         return fallback
 
 
@@ -253,31 +299,41 @@ def chat_with_ai(
     history: list[dict[str, str]] | None = None,
     api_key: str | None = None,
 ) -> dict[str, Any]:
+    """Answer a clean-air question via Gemini 2.5 Flash or local scientific fallback."""
+    safe_message = str(message or "").strip()
+    if not safe_message:
+        return {"mode": "local_optimizer", "reply": "Please ask a question about local air quality or clean-air routines."}
+
     key = (api_key or os.environ.get("GEMINI_API_KEY") or "").strip()
     context = _build_context_summary(aqi_data, profile)
 
     if key:
-        history_text = ""
-        for item in (history or [])[-6:]:
-            role = item.get("role", "user")
-            history_text += f"{role.upper()}: {item.get('text', '')}\n"
+        safe_history = [
+            item
+            for item in (history if isinstance(history, list) else [])[-6:]
+            if isinstance(item, dict) and isinstance(item.get("text"), str)
+        ]
+        history_text = "".join(
+            f"{('ASSISTANT' if item.get('role') == 'assistant' else 'USER')}: {item['text']}\n"
+            for item in safe_history
+        )
 
         prompt = (
             "You are AeroHearth AI, a compassionate, science-backed winter smog & clean-air advisor for families and communities.\n"
             "Use the real-time telemetry below to answer clearly, practically, and concisely. Quantify health & emission impacts whenever possible.\n\n"
             f"LIVE CONTEXT:\n{json.dumps(context, ensure_ascii=False)}\n\n"
             f"RECENT CHAT:\n{history_text}\n"
-            f"USER QUESTION: {message}"
+            f"USER QUESTION: {safe_message}"
         )
         try:
             reply = _call_gemini(prompt, key, response_mime_type="")
             return {"mode": "gemini_live", "reply": reply}
-        except Exception as exc:
-            local = _local_chat_reply(message, aqi_data, profile)
-            local["gemini_error"] = str(exc)
+        except Exception:
+            local = _local_chat_reply(safe_message, aqi_data, profile)
+            local["gemini_error"] = "Gemini API unavailable; using local synthesizer."
             return local
 
-    return _local_chat_reply(message, aqi_data, profile)
+    return _local_chat_reply(safe_message, aqi_data, profile)
 
 
 def _local_chat_reply(message: str, aqi_data: dict[str, Any], profile: dict[str, Any]) -> dict[str, Any]:
