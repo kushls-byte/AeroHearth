@@ -48,6 +48,37 @@ body {
   display: none !important;
 }
 
+.skip-link {
+  position: absolute;
+  left: -9999px;
+  top: 0;
+  z-index: 200;
+  background: var(--emerald);
+  color: #042217;
+  font-weight: 700;
+  padding: 10px 16px;
+  border-radius: 0 0 10px 0;
+  text-decoration: none;
+}
+
+.skip-link:focus {
+  left: 12px;
+  top: 8px;
+}
+
+:focus-visible {
+  outline: 2px solid var(--emerald);
+  outline-offset: 2px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
+
 .ambient-bg {
   position: fixed;
   inset: 0;
@@ -1027,6 +1058,10 @@ body {
 }
 
 .swap-row {
+  width: 100%;
+  text-align: left;
+  font-family: inherit;
+  color: inherit;
   display: flex;
   justify-content: space-between;
   align-items: center;
