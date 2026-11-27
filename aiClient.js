@@ -44,6 +44,14 @@ async function postLocalApi(path, body, geminiKey) {
   return await resp.json();
 }
 
+function normalizeItems(items, requiredKeys, fallbackItems) {
+  if (!Array.isArray(items)) return fallbackItems;
+  const valid = items.filter(
+    (item) => item && typeof item === "object" && !Array.isArray(item) && requiredKeys.every((k) => typeof item[k] === "string" && item[k].trim())
+  );
+  return valid.length ? valid : fallbackItems;
+}
+
 function parseAndValidatePlan(rawText, fallbackPlan) {
   const cleaned = rawText
     .replace(/^```(?:json)?\s*/i, "")
@@ -56,9 +64,9 @@ function parseAndValidatePlan(rawText, fallbackPlan) {
   return {
     mode: "gemini_live",
     headline: typeof parsed.headline === "string" && parsed.headline.trim() ? parsed.headline : fallbackPlan.headline,
-    routines: Array.isArray(parsed.routines) && parsed.routines.length ? parsed.routines : fallbackPlan.routines,
-    iaq_hacks: Array.isArray(parsed.iaq_hacks) && parsed.iaq_hacks.length ? parsed.iaq_hacks : fallbackPlan.iaq_hacks,
-    alternatives: Array.isArray(parsed.alternatives) && parsed.alternatives.length ? parsed.alternatives : fallbackPlan.alternatives,
+    routines: normalizeItems(parsed.routines, ["time", "title", "action", "emission_saving"], fallbackPlan.routines),
+    iaq_hacks: normalizeItems(parsed.iaq_hacks, ["title", "cost", "impact_badge", "why", "steps"], fallbackPlan.iaq_hacks),
+    alternatives: normalizeItems(parsed.alternatives, ["swap", "personal_impact", "community_impact"], fallbackPlan.alternatives),
     community_bulletin:
       typeof parsed.community_bulletin === "string" && parsed.community_bulletin.trim()
         ? parsed.community_bulletin
@@ -270,24 +278,40 @@ export async function optimizePlanClient(aqiData, profile, geminiKey) {
   return fallbackPlan;
 }
 
+/**
+ * Send a conversational smog-advisory question via backend proxy, direct Gemini, or local fallback.
+ */
 export async function chatClient(message, aqiData, profile, history, geminiKey) {
+  const safeMessage = String(message ?? "").trim();
+  if (!safeMessage) {
+    return { mode: "local_optimizer", reply: "Please ask a question about local air quality or clean-air routines." };
+  }
+  const safeHistory = Array.isArray(history)
+    ? history
+        .filter((h) => h && typeof h === "object" && typeof h.text === "string")
+        .slice(-6)
+        .map((h) => ({ role: h.role === "assistant" ? "assistant" : "user", text: h.text }))
+    : [];
+
   try {
-    return await postLocalApi("/api/ai/chat", { message, aqi_data: aqiData, profile, history }, geminiKey);
+    return await postLocalApi("/api/ai/chat", { message: safeMessage, aqi_data: aqiData, profile, history: safeHistory }, geminiKey);
   } catch {
     // Static host -> try browser direct Gemini if key exists
   }
 
   if (geminiKey) {
     try {
+      const historyLines = safeHistory.map((h) => `${h.role.toUpperCase()}: ${h.text}`).join("\n");
       const prompt =
         "You are AeroHearth AI, a science-backed winter smog & clean-air advisor for families and communities.\n" +
         `LIVE CONTEXT: ${JSON.stringify({ location: aqiData?.location, aqi: aqiData?.aqi_calc, weather: aqiData?.weather, inversion: aqiData?.inversion, best_window: aqiData?.best_window, profile })}\n` +
-        `USER QUESTION: ${message}`;
+        (historyLines ? `RECENT CHAT:\n${historyLines}\n` : "") +
+        `USER QUESTION: ${safeMessage}`;
       const reply = await callGeminiDirect(prompt, geminiKey, "");
       return { mode: "gemini_live", reply };
     } catch {
       // Fallback to local conversational synthesizer
     }
   }
-  return { mode: "local_optimizer", reply: buildLocalChatReply(message, aqiData) };
+  return { mode: "local_optimizer", reply: buildLocalChatReply(safeMessage, aqiData) };
 }
