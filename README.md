@@ -26,6 +26,10 @@ It combines **real-time atmospheric telemetry**, a **transparent US EPA AQI calc
    - **Indoor Air Quality (IAQ) Hacks + DIY Corsi-Rosenthal Estimator:** Interactive Room ACH & Indoor PM2.5 calculator with custom visual guide ([corsi-rosenthal-guide.jpg](assets/corsi-rosenthal-guide.jpg)).
    - **Sustainable Swaps & Direct Impact Simulator:** Toggle household & commute swaps and scale community adoption (1–500 households) to quantify personal exposure drop (`%` and `µg/m³`), daily soot prevented (`g/day`), and monthly CO₂e saved (`kg/mo`).
    - **Community Action Bulletin & Ask AeroHearth AI:** Copyable neighborhood/school alert plus a live context-aware Q&A sidebar powered by **Gemini 2.5 Flash** (when a Gemini API key is configured) or the built-in local synthesizer.
+6. **Security, Accessibility & Performance**
+   - **Security:** Strict `Content-Security-Policy` and HTTP security headers (`vercel.json` & `server.py`), Gemini API key passed via `x-goog-api-key` header rather than URL query strings, validated LLM JSON responses, HTML escaping, coordinate bounds validation, and `GET`-only same-origin Service Worker caching (`sw.js`).
+   - **Accessibility (WCAG 2.1 AA):** Skip-to-content link, `:focus-visible` outlines, `prefers-reduced-motion` support, modal focus management with `inert` background locking and `Escape` handling, WAI-ARIA `tablist`/`tabpanel` keyboard navigation (`ArrowLeft`/`ArrowRight`/`Home`/`End`), `aria-live` status/chat regions, and high-contrast AQI colors.
+   - **Reliability:** `AbortController` request-cancellation guards, fetch timeouts (`AbortSignal.timeout`), and event-delegated DOM updates.
 
 ---
 
