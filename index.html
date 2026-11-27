@@ -1,0 +1,440 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="theme-color" content="#0e2026" />
+  <meta name="description" content="AeroHearth is a GenAI-powered web app helping families and communities navigate severe winter smog with real-time US EPA AQI calculations, low-emission routines, and indoor air quality hacks." />
+  <link rel="manifest" href="manifest.json" />
+  <link rel="icon" type="image/jpeg" href="assets/aerohearth-logo.jpg" />
+  <title>AeroHearth — GenAI Winter Smog &amp; Clean-Air Website App</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;600;700&family=Plus+Jakarta+Sans:wght@400;500;600;700;800&family=Space+Grotesk:wght@500;600;700&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div class="ambient-bg" id="ambientBg"></div>
+
+  <!-- Location Permission Modal (Explicitly asks permission first, then uses browser GPS) -->
+  <div class="modal-backdrop" id="locationModal" role="dialog" aria-modal="true" aria-labelledby="locModalTitle">
+    <div class="modal-card">
+      <div class="modal-brand">
+        <img src="assets/aerohearth-logo.jpg" alt="AeroHearth logo" class="modal-logo" />
+        <div>
+          <span class="badge-pill">Real-Time Environmental Intelligence</span>
+          <h2 id="locModalTitle">Enable Location for Live Smog Shield</h2>
+        </div>
+      </div>
+      <p class="modal-desc">
+        <strong>AeroHearth</strong> requests your device location to measure real-time local pollutants
+        (<code>PM2.5</code>, <code>PM10</code>, <code>NO₂</code>, <code>SO₂</code>, <code>O₃</code>, <code>CO</code>),
+        compute your exact <strong>US EPA AQI</strong>, and detect winter thermal inversions in your neighborhood.
+      </p>
+      <div class="permission-note">
+        <span class="perm-icon">📍</span>
+        <span>Coordinates are used strictly for live air-quality telemetry &amp; tailored routines—never stored on a server.</span>
+      </div>
+      <div class="modal-actions">
+        <button class="btn btn-primary" id="grantLocationBtn">Allow Location Access &amp; Scan Air</button>
+        <button class="btn btn-ghost" id="skipLocationBtn">Select City from Dropdown Instead</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Gemini API Key Settings Modal -->
+  <div class="modal-backdrop hidden" id="aiSettingsModal" role="dialog" aria-modal="true" aria-labelledby="aiModalTitle">
+    <div class="modal-card">
+      <div class="modal-header-row">
+        <h2 id="aiModalTitle">GenAI Engine Configuration</h2>
+        <button class="icon-btn" id="closeAiModalBtn" aria-label="Close settings">✕</button>
+      </div>
+      <p class="modal-desc">
+        Connect a <strong>Google Gemini API Key</strong> (<code>gemini-2.5-flash</code>) for live generative reasoning,
+        custom routine synthesis, and conversational coaching. Without a key, AeroHearth runs its built-in
+        scientific <strong>Local Smog Intelligence Synthesizer</strong> automatically.
+      </p>
+      <label class="field-label" for="geminiKeyInput">Gemini API Key (stored only in this browser session)</label>
+      <input type="password" id="geminiKeyInput" class="text-input" placeholder="AIzaSy..." autocomplete="off" />
+      <div class="modal-actions">
+        <button class="btn btn-primary" id="saveGeminiKeyBtn">Save &amp; Activate Gemini Live</button>
+        <button class="btn btn-ghost" id="clearGeminiKeyBtn">Use Local Synthesizer</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Top Navigation Bar -->
+  <header class="topbar">
+    <div class="brand">
+      <img src="assets/aerohearth-logo.jpg" alt="AeroHearth" class="brand-logo" />
+      <div>
+        <div class="brand-title-row">
+          <span class="brand-name">AeroHearth</span>
+          <span class="ai-mode-badge" id="aiModeBadge">Local AI Ready</span>
+        </div>
+        <p class="brand-sub">Winter Smog &amp; Clean-Air Intelligence for Families &amp; Communities</p>
+      </div>
+    </div>
+
+    <div class="topbar-controls">
+      <!-- Searchable City Dropdown + Global Lookup -->
+      <div class="city-picker" id="cityPicker">
+        <button class="city-trigger" id="cityTriggerBtn" type="button" aria-expanded="false">
+          <span class="pin-dot"></span>
+          <span id="selectedCityLabel">Detecting / Selecting City...</span>
+          <span class="chevron">▾</span>
+        </button>
+        <div class="city-dropdown hidden" id="cityDropdown">
+          <div class="city-search-wrap">
+            <input type="text" id="citySearchInput" class="city-search-input" placeholder="Search 110+ curated or any global city..." autocomplete="off" />
+            <span class="search-hint">Type any city worldwide</span>
+          </div>
+          <div class="city-list" id="cityList"></div>
+        </div>
+      </div>
+
+      <button class="btn btn-outline btn-sm" id="locateMeBtn" type="button" title="Request GPS & recalculate local AQI">
+        📍 Use My Location
+      </button>
+
+      <div class="mode-switch" role="group" aria-label="View mode">
+        <button class="mode-btn active" id="familyModeBtn" type="button">Family</button>
+        <button class="mode-btn" id="communityModeBtn" type="button">Community</button>
+      </div>
+
+      <button class="btn btn-outline btn-sm" id="openAiSettingsBtn" type="button">✦ Gemini AI Key</button>
+      <button class="btn btn-outline btn-sm hidden" id="installPwaBtn" type="button">⬇ Install App</button>
+      <button class="btn btn-outline btn-sm" id="printReportBtn" type="button" title="Export or print current clean-air report">🖨 Export Plan</button>
+    </div>
+  </header>
+
+  <main class="container">
+    <!-- Website Sub-Nav Strip -->
+    <nav class="web-subnav" aria-label="Website sections">
+      <a href="#aqi-dashboard" class="subnav-link">📊 Live AQI &amp; Inversion</a>
+      <a href="#lifestyle-profile" class="subnav-link">🏡 Family &amp; Lifestyle</a>
+      <a href="#ai-action-plan" class="subnav-link">✦ AI Routines &amp; IAQ Hacks</a>
+      <a href="#how-it-works" class="subnav-link">🔬 Methodology</a>
+    </nav>
+
+    <!-- Status Banner -->
+    <div class="status-strip" id="statusStrip">
+      <span id="locationStatusText">Waiting for location permission or city selection...</span>
+      <span id="telemetryTimestamp" class="mono muted"></span>
+    </div>
+
+    <!-- HERO SECTION: Live AQI Gauge + EPA Calculator + 24h Inversion Forecast -->
+    <section class="hero-grid" id="aqi-dashboard">
+      <article class="card aqi-hero-card">
+        <div class="card-head">
+          <div>
+            <span class="eyebrow">Real-Time US EPA AQI Engine</span>
+            <h1 id="heroCityHeading">—</h1>
+          </div>
+          <span class="category-pill" id="aqiCategoryPill">Loading</span>
+        </div>
+
+        <div class="aqi-gauge-row">
+          <div class="gauge-wrap">
+            <svg viewBox="0 0 180 180" class="aqi-gauge-svg" aria-hidden="true">
+              <circle cx="90" cy="90" r="76" class="gauge-track" />
+              <circle cx="90" cy="90" r="76" class="gauge-progress" id="gaugeProgressCircle" stroke-dasharray="477.5" stroke-dashoffset="477.5" />
+            </svg>
+            <div class="gauge-center">
+              <span class="gauge-number mono" id="aqiValueDisplay">--</span>
+              <span class="gauge-sub">US EPA AQI</span>
+            </div>
+          </div>
+
+          <div class="hero-metrics">
+            <div class="metric-box">
+              <span class="metric-label">Dominant Pollutant</span>
+              <strong class="metric-val" id="dominantPollutantVal">—</strong>
+            </div>
+            <div class="metric-box">
+              <span class="metric-label">Winter Inversion Risk</span>
+              <strong class="metric-val" id="inversionRiskVal">—</strong>
+            </div>
+            <div class="metric-box">
+              <span class="metric-label">Cleanest Airing Window</span>
+              <strong class="metric-val accent-green" id="bestWindowVal">—</strong>
+            </div>
+            <div class="metric-box">
+              <span class="metric-label">Passive Dose Equiv.</span>
+              <strong class="metric-val" id="cigEquivVal">—</strong>
+            </div>
+          </div>
+        </div>
+
+        <p class="hero-summary" id="aqiSummaryText">Fetching live pollutant sensors...</p>
+
+        <div class="weather-strip" id="weatherStrip">
+          <span>🌡️ Temp: <strong id="wxTemp">--</strong></span>
+          <span>💧 Humidity: <strong id="wxHumidity">--</strong></span>
+          <span>💨 Wind: <strong id="wxWind">--</strong></span>
+          <span>🛰️ Provider US AQI: <strong id="providerAqi">--</strong></span>
+        </div>
+
+        <div class="formula-toggle-row">
+          <button class="link-btn" id="toggleFormulaBtn" type="button">▾ Show Automatic AQI Calculation Breakdown</button>
+        </div>
+        <div class="formula-drawer hidden" id="formulaDrawer">
+          <p class="formula-equation mono">
+            I = ((I_high - I_low) / (C_high - C_low)) × (C - C_low) + I_low
+          </p>
+          <div id="formulaBreakdownContent" class="formula-steps"></div>
+        </div>
+      </article>
+
+      <!-- Live Pollutant Sub-Indices + 24h Smog Forecast Chart -->
+      <article class="card telemetry-card">
+        <div class="card-head">
+          <div>
+            <span class="eyebrow">Live Pollutant Concentrations &amp; Sub-Indices</span>
+            <h2>6-Pollutant Sensor Breakdown</h2>
+          </div>
+          <span class="mono muted small" id="dataSourceTag">Open-Meteo Live</span>
+        </div>
+
+        <div class="pollutant-grid" id="pollutantGrid"></div>
+
+        <div class="forecast-section">
+          <div class="forecast-header">
+            <h3>Next 24-Hour PM2.5 Curve &amp; Clean Ventilation Window</h3>
+            <span class="legend-chip"><i class="dot-green"></i> Best Window</span>
+          </div>
+          <div class="chart-wrap" id="forecastChartWrap"></div>
+          <div class="inversion-reasons" id="inversionReasons"></div>
+        </div>
+      </article>
+    </section>
+
+    <!-- HOUSEHOLD & LIFESTYLE CONFIGURATOR -->
+    <section class="card profile-card" id="lifestyle-profile">
+      <div class="profile-header">
+        <div>
+          <span class="eyebrow">Tailored to Your Location &amp; Lifestyle</span>
+          <h2>Household &amp; Community Profile</h2>
+        </div>
+        <button class="btn btn-primary" id="optimizeAiBtn" type="button">
+          ✦ Optimize My Plan with GenAI
+        </button>
+      </div>
+
+      <div class="profile-grid">
+        <div class="profile-group">
+          <label class="field-label">Household Vulnerabilities</label>
+          <div class="chip-row">
+            <button class="toggle-chip active" data-profile="has_children" type="button">👶 Children / School Kids</button>
+            <button class="toggle-chip" data-profile="has_seniors" type="button">🧓 Seniors (65+)</button>
+            <button class="toggle-chip active" data-profile="respiratory_sensitivity" type="button">🫁 Asthma / Sensitive Lungs</button>
+            <button class="toggle-chip" data-profile="has_hepa" type="button">🌀 Own HEPA Purifier</button>
+          </div>
+        </div>
+
+        <div class="profile-group">
+          <label class="field-label" for="heatingSelect">Home Heating</label>
+          <select id="heatingSelect" class="select-input">
+            <option value="gas_central">Gas Boiler / Central Heating</option>
+            <option value="wood_coal">Wood / Coal / Biomass Stove</option>
+            <option value="electric">Electric / Heat Pump</option>
+            <option value="district">District / No Active Heating</option>
+          </select>
+        </div>
+
+        <div class="profile-group">
+          <label class="field-label" for="cookingSelect">Cooking Fuel</label>
+          <select id="cookingSelect" class="select-input">
+            <option value="gas">Gas / LPG Stove</option>
+            <option value="electric">Induction / Electric</option>
+            <option value="solid">Solid Fuel / Wood</option>
+          </select>
+        </div>
+
+        <div class="profile-group">
+          <label class="field-label" for="commuteSelect">Primary Daily Commute</label>
+          <select id="commuteSelect" class="select-input">
+            <option value="car">Solo Petrol/Diesel Car</option>
+            <option value="two_wheeler">Two-Wheeler / Scooter</option>
+            <option value="transit">Metro / Bus / Carpool</option>
+            <option value="wfh">Walk / Cycle / Remote</option>
+          </select>
+        </div>
+      </div>
+    </section>
+
+    <!-- MAIN FEATURE TABS + GENAI ASSISTANT SPLIT -->
+    <section class="workspace-split" id="ai-action-plan">
+      <div class="workspace-main">
+        <div class="ai-headline-banner" id="aiHeadlineBanner">
+          <span class="spark-icon">✦</span>
+          <p id="aiHeadlineText">Analyzing local smog telemetry and household risk factors...</p>
+        </div>
+
+        <div class="tabs-bar" role="tablist">
+          <button class="tab-btn active" data-tab="routines" role="tab" type="button">🕒 Low-Emission Daily Routines</button>
+          <button class="tab-btn" data-tab="iaq" role="tab" type="button">🏠 Indoor Air Quality Hacks</button>
+          <button class="tab-btn" data-tab="impact" role="tab" type="button">🌱 Sustainable Swaps &amp; Direct Impact</button>
+          <button class="tab-btn" data-tab="community" role="tab" type="button">🤝 Community Action Bulletin</button>
+        </div>
+
+        <!-- TAB 1: LOW-EMISSION DAILY ROUTINES -->
+        <div class="tab-panel active" id="tab-routines">
+          <div class="routines-timeline" id="routinesTimeline"></div>
+        </div>
+
+        <!-- TAB 2: INDOOR AIR QUALITY HACKS + DIY CORSI-ROSENTHAL CALCULATOR -->
+        <div class="tab-panel" id="tab-iaq">
+          <div class="cr-feature-card">
+            <img src="assets/corsi-rosenthal-guide.jpg" alt="DIY Corsi-Rosenthal Box air purifier illustration" class="cr-image" />
+            <div class="cr-body">
+              <span class="eyebrow">High-Impact DIY Indoor Air Protection</span>
+              <h3>Corsi-Rosenthal Box Room CADR Estimator</h3>
+              <p class="muted">
+                Four 20×20 MERV-13 filters + one box fan achieves hospital-grade PM2.5 removal for ~\$55.
+                Check how fast it cleans your room during winter smog lock-in:
+              </p>
+              <div class="cr-sliders">
+                <label>Room Area: <strong id="roomAreaVal">220</strong> sq ft
+                  <input type="range" id="roomAreaSlider" min="100" max="600" step="20" value="220" />
+                </label>
+                <label>Fan Speed: <strong id="fanSpeedLabel">Medium (450 CFM)</strong>
+                  <select id="fanSpeedSelect" class="select-input">
+                    <option value="320">Low Quiet (320 CFM)</option>
+                    <option value="450" selected>Medium Balanced (450 CFM)</option>
+                    <option value="600">High Smog Surge (600 CFM)</option>
+                  </select>
+                </label>
+              </div>
+              <div class="cr-results">
+                <div><span>Air Changes / Hour</span><strong id="achOutput" class="accent-green">--</strong></div>
+                <div><span>Est. Indoor PM2.5</span><strong id="indoorPmOutput">--</strong></div>
+                <div><span>Infiltration Drop</span><strong id="pmDropOutput">-74%</strong></div>
+              </div>
+            </div>
+          </div>
+          <div class="hacks-grid" id="iaqHacksGrid"></div>
+        </div>
+
+        <!-- TAB 3: SUSTAINABLE ALTERNATIVES & DIRECT IMPACT SIMULATOR -->
+        <div class="tab-panel" id="tab-impact">
+          <div class="impact-summary-bar">
+            <div class="impact-kpi">
+              <span>Your Exposure Drop</span>
+              <strong id="simExposureDrop" class="accent-green">0%</strong>
+              <small id="simUgSaved">0 µg/m³ indoor/inhaled reduction</small>
+            </div>
+            <div class="impact-kpi">
+              <span>Direct PM2.5 Prevented</span>
+              <strong id="simPmPrevented">0 g/day</strong>
+              <small>Tailpipe &amp; combustion soot avoided</small>
+            </div>
+            <div class="impact-kpi">
+              <span>Community CO₂e Saved</span>
+              <strong id="simCo2Saved">0 kg/mo</strong>
+              <small id="simScaleLabel">Scaled for 50 participating families</small>
+            </div>
+          </div>
+
+          <div class="community-scale-row">
+            <label for="communityScaleSlider">
+              Simulate Community Adoption: <strong id="communityCountLabel">50</strong> Households in Your Neighborhood
+            </label>
+            <input type="range" id="communityScaleSlider" min="1" max="500" step="5" value="50" />
+          </div>
+
+          <div class="swaps-list" id="sustainableSwapsList"></div>
+          <div class="alternatives-cards" id="aiAlternativesGrid"></div>
+        </div>
+
+        <!-- TAB 4: COMMUNITY ACTION BULLETIN -->
+        <div class="tab-panel" id="tab-community">
+          <div class="card bulletin-card">
+            <div class="card-head">
+              <div>
+                <span class="eyebrow">Shareable Neighborhood &amp; School Clean-Air Alert</span>
+                <h3>Community Smog Response Bulletin</h3>
+              </div>
+              <button class="btn btn-primary btn-sm" id="copyBulletinBtn" type="button">📋 Copy Alert Text</button>
+            </div>
+            <pre class="bulletin-pre" id="communityBulletinText"></pre>
+            <div class="community-actions-grid">
+              <div class="mini-card">
+                <h4>🚗 School-Run Carpool Trigger</h4>
+                <p>When local AQI exceeds 150, coordinate 3-family EV/hybrid carpools to cut morning idling outside school gates by 65%.</p>
+              </div>
+              <div class="mini-card">
+                <h4>🔥 Zero Open-Burning Pact</h4>
+                <p>One pile of smoldering winter leaves emits as much fine PM2.5 as dozens of idling cars—organize weekly leaf mulching instead.</p>
+              </div>
+              <div class="mini-card">
+                <h4>🏫 Clean-Air Buddy Check</h4>
+                <p>Share DIY MERV-13 filter kits with elderly neighbors and move youth outdoor sports indoors whenever AQI crosses 150.</p>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- RIGHT RAIL: LIVE GENAI CONVERSATIONAL ASSISTANT -->
+      <aside class="card ai-chat-panel">
+        <div class="chat-head">
+          <div class="chat-title-wrap">
+            <span class="chat-avatar">✦</span>
+            <div>
+              <h2>Ask AeroHearth AI</h2>
+              <span class="muted small" id="chatContextSubtitle">Context-aware smog advisor</span>
+            </div>
+          </div>
+        </div>
+
+        <div class="quick-prompts" id="quickPrompts">
+          <button class="prompt-chip" data-prompt="Explain why our AQI is at this level today and what is driving it." type="button">Why is AQI like this?</button>
+          <button class="prompt-chip" data-prompt="Plan safe school commute and outdoor timing for children today." type="button">School commute plan</button>
+          <button class="prompt-chip" data-prompt="How should I seal and filter my home tonight?" type="button">Home sealing &amp; DIY filter</button>
+          <button class="prompt-chip" data-prompt="Draft a short WhatsApp alert for my neighborhood." type="button">Neighborhood alert</button>
+        </div>
+
+        <div class="chat-messages" id="chatMessages">
+          <div class="msg msg-ai">
+            <strong>AeroHearth AI</strong>
+            <p>Select a city or grant location access—I'll read your live pollutant sensors, thermal inversion risk, and household profile so every answer is tailored to your air right now.</p>
+          </div>
+        </div>
+
+        <form class="chat-form" id="chatForm">
+          <input type="text" id="chatInput" class="text-input" placeholder="Ask about N95 masks, ventilation, DIY purifiers..." autocomplete="off" />
+          <button class="btn btn-primary" type="submit" id="sendChatBtn">Send</button>
+        </form>
+      </aside>
+    </section>
+
+    <!-- Website Methodology & Architecture Section -->
+    <section class="card methodology-card" id="how-it-works">
+      <span class="eyebrow">Transparent Environmental Science &amp; GenAI</span>
+      <h2>How AeroHearth Protects Families &amp; Communities</h2>
+      <div class="community-actions-grid methodology-grid">
+        <div class="mini-card">
+          <h4>1. Permission-First Live Telemetry</h4>
+          <p>Requests browser geolocation or selects from 114+ curated &amp; global cities via Open-Meteo Geocoding, fetching live hourly pollutants and surface meteorology.</p>
+        </div>
+        <div class="mini-card">
+          <h4>2. Transparent US EPA AQI Engine</h4>
+          <p>Computes sub-indices for PM2.5, PM10, NO₂, SO₂, O₃, and CO using official piecewise linear breakpoint interpolation and scores winter thermal inversion traps.</p>
+        </div>
+        <div class="mini-card">
+          <h4>3. GenAI + Quantified Impact</h4>
+          <p>Combines Gemini 2.5 Flash reasoning with household energy/commute modeling to explain exact personal exposure drops and neighborhood emission savings.</p>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="footer">
+    <span><strong>AeroHearth</strong> · Real-Time US EPA AQI + Winter Smog GenAI Companion</span>
+    <span>Live Data: Open-Meteo Air Quality &amp; Weather APIs · Geolocation &amp; Geocoding Ready</span>
+  </footer>
+
+  <script type="module" src="app.js"></script>
+</body>
+</html>

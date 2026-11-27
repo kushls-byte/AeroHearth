@@ -1,0 +1,16 @@
+{
+  "name": "AeroHearth — Winter Smog & Clean-Air AI",
+  "short_name": "AeroHearth",
+  "description": "GenAI-powered assistant helping families and communities navigate severe winter smog with real-time US EPA AQI calculations, low-emission routines, and indoor air quality hacks.",
+  "start_url": "./index.html",
+  "display": "standalone",
+  "background_color": "#071317",
+  "theme_color": "#0e2026",
+  "icons": [
+    {
+      "src": "assets/aerohearth-logo.jpg",
+      "sizes": "512x512",
+      "type": "image/jpeg"
+    }
+  ]
+}
