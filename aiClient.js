@@ -12,10 +12,14 @@ async function callGeminiDirect(prompt, apiKey, mimeType = "application/json") {
   if (mimeType) {
     payload.generationConfig.responseMimeType = mimeType;
   }
-  const resp = await fetch(`${GEMINI_BROWSER_ENDPOINT}?key=${encodeURIComponent(apiKey)}`, {
+  const resp = await fetch(GEMINI_BROWSER_ENDPOINT, {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: {
+      "Content-Type": "application/json",
+      "x-goog-api-key": apiKey,
+    },
     body: JSON.stringify(payload),
+    signal: AbortSignal.timeout ? AbortSignal.timeout(20000) : undefined,
   });
   if (!resp.ok) {
     throw new Error(`Gemini API HTTP ${resp.status}`);
@@ -25,6 +29,41 @@ async function callGeminiDirect(prompt, apiKey, mimeType = "application/json") {
   const text = parts.map((p) => p.text || "").join("").trim();
   if (!text) throw new Error("Empty Gemini response");
   return text;
+}
+
+async function postLocalApi(path, body, geminiKey) {
+  const headers = { "Content-Type": "application/json" };
+  if (geminiKey) headers["X-Gemini-Key"] = geminiKey;
+  const resp = await fetch(path, {
+    method: "POST",
+    headers,
+    body: JSON.stringify(body),
+    signal: AbortSignal.timeout ? AbortSignal.timeout(12000) : undefined,
+  });
+  if (!resp.ok) throw new Error(`API HTTP ${resp.status}`);
+  return await resp.json();
+}
+
+function parseAndValidatePlan(rawText, fallbackPlan) {
+  const cleaned = rawText
+    .replace(/^```(?:json)?\s*/i, "")
+    .replace(/\s*```$/i, "")
+    .trim();
+  const parsed = JSON.parse(cleaned);
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error("Invalid plan structure");
+  }
+  return {
+    mode: "gemini_live",
+    headline: typeof parsed.headline === "string" && parsed.headline.trim() ? parsed.headline : fallbackPlan.headline,
+    routines: Array.isArray(parsed.routines) && parsed.routines.length ? parsed.routines : fallbackPlan.routines,
+    iaq_hacks: Array.isArray(parsed.iaq_hacks) && parsed.iaq_hacks.length ? parsed.iaq_hacks : fallbackPlan.iaq_hacks,
+    alternatives: Array.isArray(parsed.alternatives) && parsed.alternatives.length ? parsed.alternatives : fallbackPlan.alternatives,
+    community_bulletin:
+      typeof parsed.community_bulletin === "string" && parsed.community_bulletin.trim()
+        ? parsed.community_bulletin
+        : fallbackPlan.community_bulletin,
+  };
 }
 
 export function buildLocalPlan(data, profile) {
@@ -208,18 +247,12 @@ export function buildLocalChatReply(message, data) {
 
 export async function optimizePlanClient(aqiData, profile, geminiKey) {
   try {
-    const headers = { "Content-Type": "application/json" };
-    if (geminiKey) headers["X-Gemini-Key"] = geminiKey;
-    const resp = await fetch("/api/ai/optimize", {
-      method: "POST",
-      headers,
-      body: JSON.stringify({ aqi_data: aqiData, profile }),
-    });
-    if (resp.ok) return await resp.json();
+    return await postLocalApi("/api/ai/optimize", { aqi_data: aqiData, profile }, geminiKey);
   } catch {
     // Static host or offline backend -> try browser direct Gemini if key exists
   }
 
+  const fallbackPlan = buildLocalPlan(aqiData, profile);
   if (geminiKey) {
     try {
       const prompt =
@@ -229,26 +262,17 @@ export async function optimizePlanClient(aqiData, profile, geminiKey) {
         "alternatives (array of 4 objects: swap, personal_impact, community_impact, feasibility), community_bulletin (string).\n\n" +
         `TELEMETRY & PROFILE:\n${JSON.stringify({ aqiData, profile })}`;
       const raw = await callGeminiDirect(prompt, geminiKey, "application/json");
-      const parsed = JSON.parse(raw);
-      parsed.mode = "gemini_live";
-      return parsed;
+      return parseAndValidatePlan(raw, fallbackPlan);
     } catch {
       // Fallback to local scientific synthesizer
     }
   }
-  return buildLocalPlan(aqiData, profile);
+  return fallbackPlan;
 }
 
 export async function chatClient(message, aqiData, profile, history, geminiKey) {
   try {
-    const headers = { "Content-Type": "application/json" };
-    if (geminiKey) headers["X-Gemini-Key"] = geminiKey;
-    const resp = await fetch("/api/ai/chat", {
-      method: "POST",
-      headers,
-      body: JSON.stringify({ message, aqi_data: aqiData, profile, history }),
-    });
-    if (resp.ok) return await resp.json();
+    return await postLocalApi("/api/ai/chat", { message, aqi_data: aqiData, profile, history }, geminiKey);
   } catch {
     // Static host -> try browser direct Gemini if key exists
   }
