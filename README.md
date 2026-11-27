@@ -29,7 +29,7 @@ It combines **real-time atmospheric telemetry**, a **transparent US EPA AQI calc
 6. **Security, Accessibility & Performance**
    - **Security:** Strict `Content-Security-Policy` and HTTP security headers (`vercel.json` & `server.py`), Gemini API key passed via `x-goog-api-key` header rather than URL query strings, validated LLM JSON responses, HTML escaping, coordinate bounds validation, and `GET`-only same-origin Service Worker caching (`sw.js`).
    - **Accessibility (WCAG 2.1 AA):** Skip-to-content link, `:focus-visible` outlines, `prefers-reduced-motion` support, modal focus management with `inert` background locking and `Escape` handling, WAI-ARIA `tablist`/`tabpanel` keyboard navigation (`ArrowLeft`/`ArrowRight`/`Home`/`End`), `aria-live` status/chat regions, and high-contrast AQI colors.
-   - **Reliability:** `AbortController` request-cancellation guards, fetch timeouts (`AbortSignal.timeout`), and event-delegated DOM updates.
+   - **Reliability & Architecture:** Declarative table-driven US EPA AQI engines (`POLLUTANT_SPECS`), concurrent Open-Meteo telemetry & weather fetching (`ThreadPoolExecutor`), `AbortController` request-cancellation guards, fetch timeouts (`AbortSignal.timeout`), and event-delegated DOM updates.
 
 ---
 
@@ -49,7 +49,7 @@ aerohearth/
 ├── aqi_engine.py       # Python US EPA AQI & thermal inversion engine
 ├── genai_advisor.py    # Backend Gemini 2.5 Flash + local synthesizer
 ├── cities_data.py      # Python curated cities list
-├── test_aerohearth.py  # Automated unit test suite
+├── test_aerohearth.py  # Automated unit & HTTP server test suite
 ├── start-website.bat   # One-click Windows local web launcher
 ├── vercel.json         # Static deployment config for Vercel
 ├── netlify.toml        # Static deployment config for Netlify
