@@ -98,50 +98,99 @@ export function categoryForAqi(aqi) {
   };
 }
 
-export function calculateAqiFromPollutants(p) {
+const POLLUTANT_SPECS = [
+  {
+    key: "pm2_5",
+    pollutant: "PM2.5",
+    label: "Fine Particulate Matter",
+    unit: "µg/m³",
+    breakpoints: PM25_BREAKPOINTS,
+    convert: (v) => Math.floor(v * 10) / 10,
+  },
+  {
+    key: "pm10",
+    pollutant: "PM10",
+    label: "Coarse Particulate Matter",
+    unit: "µg/m³",
+    breakpoints: PM10_BREAKPOINTS,
+    convert: (v) => Math.floor(v),
+  },
+  {
+    key: "o3",
+    pollutant: "O3",
+    label: "Ground-Level Ozone",
+    unit: "ppb",
+    breakpoints: O3_BREAKPOINTS,
+    convert: (v) => Math.floor(v / 1.96),
+  },
+  {
+    key: "no2",
+    pollutant: "NO2",
+    label: "Nitrogen Dioxide",
+    unit: "ppb",
+    breakpoints: NO2_BREAKPOINTS,
+    convert: (v) => Math.floor(v / 1.88),
+  },
+  {
+    key: "so2",
+    pollutant: "SO2",
+    label: "Sulfur Dioxide",
+    unit: "ppb",
+    breakpoints: SO2_BREAKPOINTS,
+    convert: (v) => Math.floor(v / 2.62),
+  },
+  {
+    key: "co",
+    pollutant: "CO",
+    label: "Carbon Monoxide",
+    unit: "ppm",
+    breakpoints: CO_BREAKPOINTS,
+    convert: (v) => +(v / 1145).toFixed(1),
+  },
+];
+
+/**
+ * Compute US EPA AQI and pollutant sub-indices from raw concentrations (µg/m³).
+ * @param {Record<string, number | null | undefined>} p
+ */
+export function calculateAqiFromPollutants(p = {}) {
   const subs = [];
-  if (p.pm2_5 != null) {
-    const c = Math.floor(p.pm2_5 * 10) / 10;
-    const res = linearAqi(c, PM25_BREAKPOINTS);
-    subs.push({ pollutant: "PM2.5", label: "Fine Particulate Matter", raw_ugm3: +p.pm2_5.toFixed(1), converted_value: c, unit: "µg/m³", sub_aqi: res.aqi, formula: res.formula });
-  }
-  if (p.pm10 != null) {
-    const c = Math.floor(p.pm10);
-    const res = linearAqi(c, PM10_BREAKPOINTS);
-    subs.push({ pollutant: "PM10", label: "Coarse Particulate Matter", raw_ugm3: +p.pm10.toFixed(1), converted_value: c, unit: "µg/m³", sub_aqi: res.aqi, formula: res.formula });
-  }
-  if (p.o3 != null) {
-    const ppb = Math.floor(p.o3 / 1.96);
-    const res = linearAqi(ppb, O3_BREAKPOINTS);
-    subs.push({ pollutant: "O3", label: "Ground-Level Ozone", raw_ugm3: +p.o3.toFixed(1), converted_value: ppb, unit: "ppb", sub_aqi: res.aqi, formula: res.formula });
-  }
-  if (p.no2 != null) {
-    const ppb = Math.floor(p.no2 / 1.88);
-    const res = linearAqi(ppb, NO2_BREAKPOINTS);
-    subs.push({ pollutant: "NO2", label: "Nitrogen Dioxide", raw_ugm3: +p.no2.toFixed(1), converted_value: ppb, unit: "ppb", sub_aqi: res.aqi, formula: res.formula });
-  }
-  if (p.so2 != null) {
-    const ppb = Math.floor(p.so2 / 2.62);
-    const res = linearAqi(ppb, SO2_BREAKPOINTS);
-    subs.push({ pollutant: "SO2", label: "Sulfur Dioxide", raw_ugm3: +p.so2.toFixed(1), converted_value: ppb, unit: "ppb", sub_aqi: res.aqi, formula: res.formula });
-  }
-  if (p.co != null) {
-    const ppm = +(p.co / 1145).toFixed(1);
-    const res = linearAqi(ppm, CO_BREAKPOINTS);
-    subs.push({ pollutant: "CO", label: "Carbon Monoxide", raw_ugm3: +p.co.toFixed(1), converted_value: ppm, unit: "ppm", sub_aqi: res.aqi, formula: res.formula });
+  for (const spec of POLLUTANT_SPECS) {
+    const raw = p[spec.key];
+    if (raw == null || !Number.isFinite(Number(raw))) continue;
+    const clamped = Math.max(0, Number(raw));
+    const converted = spec.convert(clamped);
+    const res = linearAqi(converted, spec.breakpoints);
+    subs.push({
+      pollutant: spec.pollutant,
+      label: spec.label,
+      raw_ugm3: +clamped.toFixed(1),
+      converted_value: converted,
+      unit: spec.unit,
+      sub_aqi: res.aqi,
+      formula: res.formula,
+    });
   }
 
   if (!subs.length) {
-    return { aqi: 0, dominant_pollutant: "N/A", dominant_label: "N/A", category: categoryForAqi(0), sub_indices: [], cigarette_equivalent_per_day: 0 };
+    return {
+      aqi: 0,
+      dominant_pollutant: "N/A",
+      dominant_label: "N/A",
+      category: categoryForAqi(0),
+      sub_indices: [],
+      cigarette_equivalent_per_day: 0,
+    };
   }
   const dom = subs.reduce((a, b) => (b.sub_aqi > a.sub_aqi ? b : a), subs[0]);
+  const pm25Safe = Number.isFinite(Number(p.pm2_5)) ? Math.max(0, Number(p.pm2_5)) : 0;
   return {
     aqi: dom.sub_aqi,
     dominant_pollutant: dom.pollutant,
     dominant_label: dom.label,
     category: categoryForAqi(dom.sub_aqi),
     sub_indices: subs,
-    cigarette_equivalent_per_day: +((p.pm2_5 || 0) / 22).toFixed(2),
+    cigarette_equivalent_per_day: +(pm25Safe / 22).toFixed(2),
   };
 }
 
@@ -193,8 +242,23 @@ export async function fetchOpenMeteoDirect(lat, lon, cityName, country = "", sig
     throw new Error("Invalid coordinates.");
   }
 
-  const aqUrl = `https://air-quality-api.open-meteo.com/v1/air-quality?latitude=${numLat.toFixed(4)}&longitude=${numLon.toFixed(4)}&current=pm10,pm2_5,carbon_monoxide,nitrogen_dioxide,sulphur_dioxide,ozone,us_aqi,european_aqi&hourly=pm2_5,pm10,nitrogen_dioxide,us_aqi&forecast_days=2&timezone=auto`;
-  const wxUrl = `https://api.open-meteo.com/v1/forecast?latitude=${numLat.toFixed(4)}&longitude=${numLon.toFixed(4)}&current=temperature_2m,relative_humidity_2m,wind_speed_10m,weather_code&forecast_days=2&timezone=auto`;
+  const aqParams = new URLSearchParams({
+    latitude: numLat.toFixed(4),
+    longitude: numLon.toFixed(4),
+    current: "pm10,pm2_5,carbon_monoxide,nitrogen_dioxide,sulphur_dioxide,ozone,us_aqi,european_aqi",
+    hourly: "pm2_5,pm10,nitrogen_dioxide,us_aqi",
+    forecast_days: "2",
+    timezone: "auto",
+  });
+  const wxParams = new URLSearchParams({
+    latitude: numLat.toFixed(4),
+    longitude: numLon.toFixed(4),
+    current: "temperature_2m,relative_humidity_2m,wind_speed_10m,weather_code",
+    forecast_days: "2",
+    timezone: "auto",
+  });
+  const aqUrl = `https://air-quality-api.open-meteo.com/v1/air-quality?${aqParams}`;
+  const wxUrl = `https://api.open-meteo.com/v1/forecast?${wxParams}`;
 
   const timeoutSignal = AbortSignal.timeout ? AbortSignal.timeout(10000) : undefined;
   const fetchSignal = signal && timeoutSignal && AbortSignal.any
