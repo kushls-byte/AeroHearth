@@ -60,12 +60,12 @@ export const CO_BREAKPOINTS = [
 ];
 
 export const AQI_CATEGORIES = [
-  [0, 50, "Good", "#10b981", "Clean air; ideal for full natural ventilation and outdoor activity."],
-  [51, 100, "Moderate", "#f59e0b", "Acceptable air; sensitive respiratory groups should monitor symptoms."],
-  [101, 150, "Unhealthy for Sensitive Groups", "#f97316", "Children, seniors, and asthma/heart patients should limit prolonged outdoor exertion."],
-  [151, 200, "Unhealthy", "#ef4444", "Everyone may begin experiencing respiratory irritation; wear N95/FFP2 outdoors."],
-  [201, 300, "Very Unhealthy", "#a855f7", "Health alert: winter smog accumulation severe. Seal drafts and run indoor filtration."],
-  [301, 500, "Hazardous", "#be123c", "Emergency conditions: avoid outdoor exposure, suspend outdoor exercise, and run high-CADR filtration."],
+  [0, 50, "Good", "#34d399", "Clean air; ideal for full natural ventilation and outdoor activity."],
+  [51, 100, "Moderate", "#fbbf24", "Acceptable air; sensitive respiratory groups should monitor symptoms."],
+  [101, 150, "Unhealthy for Sensitive Groups", "#fb923c", "Children, seniors, and asthma/heart patients should limit prolonged outdoor exertion."],
+  [151, 200, "Unhealthy", "#f87171", "Everyone may begin experiencing respiratory irritation; wear N95/FFP2 outdoors."],
+  [201, 300, "Very Unhealthy", "#c084fc", "Health alert: winter smog accumulation severe. Seal drafts and run indoor filtration."],
+  [301, 500, "Hazardous", "#fb7185", "Emergency conditions: avoid outdoor exposure, suspend outdoor exercise, and run high-CADR filtration."],
 ];
 
 function linearAqi(conc, breakpoints) {
@@ -186,11 +186,25 @@ export function assessWinterInversionRisk(tempC, windKmh, humidityPct, pm25) {
   };
 }
 
-export async function fetchOpenMeteoDirect(lat, lon, cityName, country = "") {
-  const aqUrl = `https://air-quality-api.open-meteo.com/v1/air-quality?latitude=${lat.toFixed(4)}&longitude=${lon.toFixed(4)}&current=pm10,pm2_5,carbon_monoxide,nitrogen_dioxide,sulphur_dioxide,ozone,us_aqi,european_aqi&hourly=pm2_5,pm10,nitrogen_dioxide,us_aqi&forecast_days=2&timezone=auto`;
-  const wxUrl = `https://api.open-meteo.com/v1/forecast?latitude=${lat.toFixed(4)}&longitude=${lon.toFixed(4)}&current=temperature_2m,relative_humidity_2m,wind_speed_10m,weather_code&forecast_days=2&timezone=auto`;
+export async function fetchOpenMeteoDirect(lat, lon, cityName, country = "", signal = null) {
+  const numLat = Number(lat);
+  const numLon = Number(lon);
+  if (!Number.isFinite(numLat) || !Number.isFinite(numLon) || numLat < -90 || numLat > 90 || numLon < -180 || numLon > 180) {
+    throw new Error("Invalid coordinates.");
+  }
 
-  const [aqResp, wxResp] = await Promise.all([fetch(aqUrl), fetch(wxUrl)]);
+  const aqUrl = `https://air-quality-api.open-meteo.com/v1/air-quality?latitude=${numLat.toFixed(4)}&longitude=${numLon.toFixed(4)}&current=pm10,pm2_5,carbon_monoxide,nitrogen_dioxide,sulphur_dioxide,ozone,us_aqi,european_aqi&hourly=pm2_5,pm10,nitrogen_dioxide,us_aqi&forecast_days=2&timezone=auto`;
+  const wxUrl = `https://api.open-meteo.com/v1/forecast?latitude=${numLat.toFixed(4)}&longitude=${numLon.toFixed(4)}&current=temperature_2m,relative_humidity_2m,wind_speed_10m,weather_code&forecast_days=2&timezone=auto`;
+
+  const timeoutSignal = AbortSignal.timeout ? AbortSignal.timeout(10000) : undefined;
+  const fetchSignal = signal && timeoutSignal && AbortSignal.any
+    ? AbortSignal.any([signal, timeoutSignal])
+    : (signal || timeoutSignal);
+
+  const [aqResp, wxResp] = await Promise.all([
+    fetch(aqUrl, { signal: fetchSignal }),
+    fetch(wxUrl, { signal: fetchSignal }),
+  ]);
   if (!aqResp.ok || !wxResp.ok) {
     throw new Error("Live Open-Meteo telemetry unavailable.");
   }
