@@ -134,10 +134,39 @@ const els = {
   chatMessages: document.getElementById("chatMessages"),
   chatForm: document.getElementById("chatForm"),
   chatInput: document.getElementById("chatInput"),
+  sendChatBtn: document.getElementById("sendChatBtn"),
   chatContextSubtitle: document.getElementById("chatContextSubtitle"),
   installPwaBtn: document.getElementById("installPwaBtn"),
   printReportBtn: document.getElementById("printReportBtn"),
 };
+
+let lastFocusedBeforeModal = null;
+let locationAbortController = null;
+let locationRequestSeq = 0;
+
+function setBackgroundInert(isInert) {
+  for (const tag of ["header", "main", "footer"]) {
+    const el = document.querySelector(tag);
+    if (el) el.inert = isInert;
+  }
+}
+
+function openModal(modalEl, focusTarget) {
+  lastFocusedBeforeModal = document.activeElement;
+  modalEl.classList.remove("hidden");
+  setBackgroundInert(true);
+  if (focusTarget) focusTarget.focus();
+}
+
+function closeModal(modalEl) {
+  modalEl.classList.add("hidden");
+  const anyOpen = !els.locationModal.classList.contains("hidden") || !els.aiSettingsModal.classList.contains("hidden");
+  setBackgroundInert(anyOpen);
+  if (!anyOpen && lastFocusedBeforeModal && typeof lastFocusedBeforeModal.focus === "function") {
+    lastFocusedBeforeModal.focus();
+    lastFocusedBeforeModal = null;
+  }
+}
 
 function updateAiBadge(mode) {
   if (state.geminiKey || mode === "gemini_live") {
@@ -239,6 +268,7 @@ function renderCityList(query) {
     const btn = document.createElement("button");
     btn.type = "button";
     btn.className = "city-option";
+    btn.setAttribute("role", "option");
     btn.innerHTML = `
       <div>
         <div><strong>${escapeHtml(city.name)}</strong>, ${escapeHtml(city.country || "")}</div>
@@ -275,7 +305,7 @@ async function reverseGeocode(lat, lon) {
 function requestUserLocation() {
   if (!("geolocation" in navigator)) {
     els.locationStatusText.textContent = "Browser geolocation is unavailable. Please choose a city from the dropdown.";
-    els.locationModal.classList.add("hidden");
+    closeModal(els.locationModal);
     selectLocation(28.6139, 77.2090, "New Delhi", "India", "Default City");
     return;
   }
@@ -283,14 +313,14 @@ function requestUserLocation() {
   els.locationStatusText.textContent = "Requesting device location permission...";
   navigator.geolocation.getCurrentPosition(
     async (pos) => {
-      els.locationModal.classList.add("hidden");
+      closeModal(els.locationModal);
       const { latitude, longitude } = pos.coords;
       els.locationStatusText.textContent = `GPS locked (${latitude.toFixed(3)}, ${longitude.toFixed(3)}). Resolving neighborhood & scanning live AQI...`;
       const geo = await reverseGeocode(latitude, longitude);
       await selectLocation(latitude, longitude, geo.city, geo.country, "GPS Permission Granted");
     },
     (err) => {
-      els.locationModal.classList.add("hidden");
+      closeModal(els.locationModal);
       els.locationStatusText.textContent = `Location access declined (${err.message}). Showing selected city—choose any city from the dropdown.`;
       if (!state.aqiData) {
         selectLocation(28.6139, 77.2090, "New Delhi", "India", "Fallback Selection");
@@ -301,7 +331,15 @@ function requestUserLocation() {
 }
 
 async function selectLocation(lat, lon, cityName, country = "", sourceLabel = "Selected") {
-  state.currentCity = { name: cityName, country, lat, lon };
+  const numLat = Number(lat);
+  const numLon = Number(lon);
+  if (!Number.isFinite(numLat) || !Number.isFinite(numLon)) return;
+
+  if (locationAbortController) locationAbortController.abort();
+  locationAbortController = new AbortController();
+  const reqId = ++locationRequestSeq;
+
+  state.currentCity = { name: cityName, country, lat: numLat, lon: numLon };
   els.selectedCityLabel.textContent = country ? `${cityName}, ${country}` : cityName;
   els.locationStatusText.textContent = `Calculating real-time AQI for ${cityName} (${sourceLabel})...`;
 
@@ -309,21 +347,26 @@ async function selectLocation(lat, lon, cityName, country = "", sourceLabel = "S
     let data = null;
     try {
       const resp = await fetch(
-        `/api/aqi?lat=${lat}&lon=${lon}&city=${encodeURIComponent(cityName)}&country=${encodeURIComponent(country)}`
+        `/api/aqi?lat=${numLat}&lon=${numLon}&city=${encodeURIComponent(cityName)}&country=${encodeURIComponent(country)}`,
+        { signal: locationAbortController.signal }
       );
       if (resp.ok) data = await resp.json();
-    } catch {
+    } catch (err) {
+      if (err?.name === "AbortError") return;
       // Fallback to direct browser fetch
     }
     if (!data || data.error) {
-      data = await fetchOpenMeteoDirect(lat, lon, cityName, country);
+      data = await fetchOpenMeteoDirect(numLat, numLon, cityName, country, locationAbortController.signal);
     }
+    if (reqId !== locationRequestSeq) return;
 
     state.aqiData = data;
     renderTelemetry(data);
     await runAiOptimization();
+    if (reqId !== locationRequestSeq) return;
     els.locationStatusText.textContent = `Live telemetry active for ${data.location.city}${data.location.country ? ", " + data.location.country : ""} · Method: ${sourceLabel}`;
   } catch (err) {
+    if (err?.name === "AbortError") return;
     els.locationStatusText.textContent = `Could not reach live Open-Meteo sensors (${err.message}).`;
   }
 }
@@ -360,24 +403,25 @@ function renderTelemetry(data) {
   els.pollutantGrid.innerHTML = "";
   els.formulaBreakdownContent.innerHTML = "";
   for (const sub of calc.sub_indices) {
-    const subColor = sub.sub_aqi > 150 ? "#ef4444" : sub.sub_aqi > 100 ? "#f97316" : sub.sub_aqi > 50 ? "#f59e0b" : "#10b981";
-    const fillPct = Math.min(100, Math.round((sub.sub_aqi / 300) * 100));
+    const subAqi = Number(sub.sub_aqi) || 0;
+    const subColor = subAqi > 150 ? "#f87171" : subAqi > 100 ? "#fb923c" : subAqi > 50 ? "#fbbf24" : "#34d399";
+    const fillPct = Math.min(100, Math.round((subAqi / 300) * 100));
     const tile = document.createElement("div");
     tile.className = "pollutant-tile";
     tile.innerHTML = `
       <div class="pollutant-top">
-        <span class="pollutant-name">${sub.pollutant}</span>
-        <span class="pollutant-subaqi" style="color:${subColor}">AQI ${sub.sub_aqi}</span>
+        <span class="pollutant-name">${escapeHtml(sub.pollutant)}</span>
+        <span class="pollutant-subaqi" style="color:${subColor}">AQI ${subAqi}</span>
       </div>
-      <div class="pollutant-val">${sub.raw_ugm3} <small class="muted">µg/m³</small></div>
-      <div class="pollutant-bar"><div class="pollutant-bar-fill" style="width:${fillPct}%;background:${subColor}"></div></div>
+      <div class="pollutant-val">${Number(sub.raw_ugm3) || 0} <small class="muted">µg/m³</small></div>
+      <div class="pollutant-bar" aria-hidden="true"><div class="pollutant-bar-fill" style="width:${fillPct}%;background:${subColor}"></div></div>
     `;
     els.pollutantGrid.appendChild(tile);
 
     const f = sub.formula;
     const row = document.createElement("div");
     row.className = "mono";
-    row.innerHTML = `<strong>${sub.pollutant}</strong>: C=${f.concentration_used} ${sub.unit} in [${f.c_low}, ${f.c_high}] → I=[${f.i_low}, ${f.i_high}] ⇒ <strong>Sub-AQI ${sub.sub_aqi}</strong>`;
+    row.innerHTML = `<strong>${escapeHtml(sub.pollutant)}</strong>: C=${Number(f.concentration_used)} ${escapeHtml(sub.unit)} in [${Number(f.c_low)}, ${Number(f.c_high)}] → I=[${Number(f.i_low)}, ${Number(f.i_high)}] ⇒ <strong>Sub-AQI ${subAqi}</strong>`;
     els.formulaBreakdownContent.appendChild(row);
   }
 
@@ -422,11 +466,13 @@ function renderForecastChart(series, bestWindow) {
 
   const labels = [0, 6, 12, 18, pts.length - 1]
     .filter((idx, i, arr) => idx < pts.length && arr.indexOf(idx) === i)
-    .map((idx) => `<text x="${pts[idx].x.toFixed(1)}" y="${h - 3}" fill="#93b4bc" font-size="10" text-anchor="middle">${pts[idx].hour}</text>`)
+    .map((idx) => `<text x="${pts[idx].x.toFixed(1)}" y="${h - 3}" fill="#93b4bc" font-size="10" text-anchor="middle">${escapeHtml(pts[idx].hour)}</text>`)
     .join("");
 
+  const chartDesc = `Next 24-hour PM2.5 forecast chart. Peak ${Math.round(maxVal / 1.12)} µg/m³. Cleanest ventilation window: ${bestWindow?.label || "midday"}.`;
+
   els.forecastChartWrap.innerHTML = `
-    <svg viewBox="0 0 ${w} ${h}" width="100%" height="126" preserveAspectRatio="none">
+    <svg viewBox="0 0 ${w} ${h}" width="100%" height="126" preserveAspectRatio="none" role="img" aria-label="${escapeHtml(chartDesc)}">
       <defs>
         <linearGradient id="pmGrad" x1="0" y1="0" x2="0" y2="1">
           <stop offset="0%" stop-color="var(--aqi-color)" stop-opacity="0.42" />
@@ -436,7 +482,7 @@ function renderForecastChart(series, bestWindow) {
       <rect x="${winX.toFixed(1)}" y="${padY - 4}" width="${winW.toFixed(1)}" height="${h - padY * 2 + 4}" rx="6" fill="rgba(52,211,153,0.18)" stroke="rgba(52,211,153,0.5)" stroke-dasharray="3 3" />
       <path d="${areaPath}" fill="url(#pmGrad)" />
       <path d="${linePath}" fill="none" stroke="var(--aqi-color)" stroke-width="2.5" />
-      ${pts.map((p) => `<circle cx="${p.x.toFixed(1)}" cy="${p.y.toFixed(1)}" r="2.5" fill="#ecf6f7"><title>${p.hour}: ${p.pm2_5} µg/m³ PM2.5</title></circle>`).join("")}
+      ${pts.map((p) => `<circle cx="${p.x.toFixed(1)}" cy="${p.y.toFixed(1)}" r="2.5" fill="#ecf6f7"><title>${escapeHtml(p.hour)}: ${Number(p.pm2_5)} µg/m³ PM2.5</title></circle>`).join("")}
       <text x="${padX}" y="12" fill="#93b4bc" font-size="10">Peak: ${Math.round(maxVal / 1.12)} µg/m³</text>
       ${labels}
     </svg>
@@ -530,25 +576,15 @@ function renderSwapsList() {
   els.sustainableSwapsList.innerHTML = SUSTAINABLE_SWAPS.map((s) => {
     const active = state.activeSwaps.has(s.id);
     return `
-      <div class="swap-row ${active ? "active" : ""}" data-swap-id="${s.id}">
+      <button type="button" class="swap-row ${active ? "active" : ""}" data-swap-id="${s.id}" aria-pressed="${active}">
         <div>
           <h4>${escapeHtml(s.title)}</h4>
           <p>${escapeHtml(s.desc)}</p>
           <div class="swap-metrics">-${s.exposureDropPct}% personal exposure · ${s.pmGramsPerDay} g/day soot avoided · ${s.co2KgPerMonth} kg CO₂e/mo</div>
         </div>
         <span class="switch-pill">${active ? "✓ Active" : "+ Enable"}</span>
-      </div>`;
+      </button>`;
   }).join("");
-
-  els.sustainableSwapsList.querySelectorAll(".swap-row").forEach((row) => {
-    row.addEventListener("click", () => {
-      const id = row.dataset.swapId;
-      if (state.activeSwaps.has(id)) state.activeSwaps.delete(id);
-      else state.activeSwaps.add(id);
-      renderSwapsList();
-      updateImpactSimulator();
-    });
-  });
 }
 
 function updateImpactSimulator() {
@@ -581,6 +617,7 @@ async function sendChatMessage(text) {
   if (!q) return;
   appendChatMsg("user", "You", q);
   els.chatInput.value = "";
+  els.sendChatBtn.disabled = true;
 
   const typingNode = appendChatMsg("ai", "AeroHearth AI", "Analyzing live air telemetry...");
   try {
@@ -597,6 +634,8 @@ async function sendChatMessage(text) {
     state.chatHistory.push({ role: "user", text: q }, { role: "assistant", text: reply });
   } catch (err) {
     typingNode.querySelector("p").textContent = `Unable to generate reply (${err.message}).`;
+  } finally {
+    els.sendChatBtn.disabled = false;
   }
 }
 
@@ -615,23 +654,42 @@ function escapeHtml(str) {
     .replace(/&/g, "&amp;")
     .replace(/</g, "&lt;")
     .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;");
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+function activateTab(btn) {
+  const tabs = Array.from(document.querySelectorAll(".tab-btn"));
+  tabs.forEach((b) => {
+    const isSelected = b === btn;
+    b.classList.toggle("active", isSelected);
+    b.setAttribute("aria-selected", String(isSelected));
+    b.setAttribute("tabindex", isSelected ? "0" : "-1");
+    const panel = document.getElementById(`tab-${b.dataset.tab}`);
+    if (panel) {
+      panel.classList.toggle("active", isSelected);
+      panel.hidden = !isSelected;
+    }
+  });
+}
+
+function skipLocationPrompt() {
+  closeModal(els.locationModal);
+  els.cityDropdown.classList.remove("hidden");
+  els.cityTriggerBtn.setAttribute("aria-expanded", "true");
+  els.citySearchInput.focus();
+  selectLocation(28.6139, 77.2090, "New Delhi", "India", "Initial Selection");
 }
 
 function wireEvents() {
   els.grantLocationBtn.addEventListener("click", requestUserLocation);
   els.locateMeBtn.addEventListener("click", requestUserLocation);
-  els.skipLocationBtn.addEventListener("click", () => {
-    els.locationModal.classList.add("hidden");
-    els.cityDropdown.classList.remove("hidden");
-    els.citySearchInput.focus();
-    selectLocation(28.6139, 77.2090, "New Delhi", "India", "Initial Selection");
-  });
+  els.skipLocationBtn.addEventListener("click", skipLocationPrompt);
 
   els.cityTriggerBtn.addEventListener("click", () => {
-    const open = els.cityDropdown.classList.toggle("hidden");
-    els.cityTriggerBtn.setAttribute("aria-expanded", String(!open));
-    if (!open) els.citySearchInput.focus();
+    const isHidden = els.cityDropdown.classList.toggle("hidden");
+    els.cityTriggerBtn.setAttribute("aria-expanded", String(!isHidden));
+    if (!isHidden) els.citySearchInput.focus();
   });
 
   document.addEventListener("click", (e) => {
@@ -641,10 +699,24 @@ function wireEvents() {
     }
   });
 
+  document.addEventListener("keydown", (e) => {
+    if (e.key !== "Escape") return;
+    if (!els.aiSettingsModal.classList.contains("hidden")) {
+      closeModal(els.aiSettingsModal);
+    } else if (!els.locationModal.classList.contains("hidden")) {
+      skipLocationPrompt();
+    } else if (!els.cityDropdown.classList.contains("hidden")) {
+      els.cityDropdown.classList.add("hidden");
+      els.cityTriggerBtn.setAttribute("aria-expanded", "false");
+      els.cityTriggerBtn.focus();
+    }
+  });
+
   els.citySearchInput.addEventListener("input", (e) => handleCitySearch(e.target.value));
 
   els.toggleFormulaBtn.addEventListener("click", () => {
     const hidden = els.formulaDrawer.classList.toggle("hidden");
+    els.toggleFormulaBtn.setAttribute("aria-expanded", String(!hidden));
     els.toggleFormulaBtn.textContent = hidden
       ? "▾ Show Automatic AQI Calculation Breakdown"
       : "▴ Hide Automatic AQI Calculation Breakdown";
@@ -654,14 +726,18 @@ function wireEvents() {
   els.familyModeBtn.addEventListener("click", () => {
     state.profile.community_mode = false;
     els.familyModeBtn.classList.add("active");
+    els.familyModeBtn.setAttribute("aria-pressed", "true");
     els.communityModeBtn.classList.remove("active");
+    els.communityModeBtn.setAttribute("aria-pressed", "false");
     runAiOptimization();
   });
   els.communityModeBtn.addEventListener("click", () => {
     state.profile.community_mode = true;
     els.communityModeBtn.classList.add("active");
+    els.communityModeBtn.setAttribute("aria-pressed", "true");
     els.familyModeBtn.classList.remove("active");
-    document.querySelector('[data-tab="community"]').click();
+    els.familyModeBtn.setAttribute("aria-pressed", "false");
+    activateTab(document.getElementById("tab-btn-community"));
     runAiOptimization();
   });
 
@@ -671,6 +747,7 @@ function wireEvents() {
       const key = chip.dataset.profile;
       state.profile[key] = !state.profile[key];
       chip.classList.toggle("active", state.profile[key]);
+      chip.setAttribute("aria-pressed", String(state.profile[key]));
       runAiOptimization();
     });
   });
@@ -686,14 +763,40 @@ function wireEvents() {
 
   els.optimizeAiBtn.addEventListener("click", runAiOptimization);
 
-  // Tabs
-  document.querySelectorAll(".tab-btn").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      document.querySelectorAll(".tab-btn").forEach((b) => b.classList.remove("active"));
-      document.querySelectorAll(".tab-panel").forEach((p) => p.classList.remove("active"));
-      btn.classList.add("active");
-      document.getElementById(`tab-${btn.dataset.tab}`).classList.add("active");
-    });
+  // Tabs + WAI-ARIA arrow key navigation
+  const tabsBar = document.querySelector(".tabs-bar");
+  const tabBtns = Array.from(document.querySelectorAll(".tab-btn"));
+  tabBtns.forEach((btn) => {
+    btn.addEventListener("click", () => activateTab(btn));
+  });
+  tabsBar.addEventListener("keydown", (e) => {
+    const idx = tabBtns.indexOf(document.activeElement);
+    if (idx === -1) return;
+    let nextIdx = null;
+    if (e.key === "ArrowRight") nextIdx = (idx + 1) % tabBtns.length;
+    else if (e.key === "ArrowLeft") nextIdx = (idx - 1 + tabBtns.length) % tabBtns.length;
+    else if (e.key === "Home") nextIdx = 0;
+    else if (e.key === "End") nextIdx = tabBtns.length - 1;
+    if (nextIdx !== null) {
+      e.preventDefault();
+      activateTab(tabBtns[nextIdx]);
+      tabBtns[nextIdx].focus();
+    }
+  });
+
+  // Sustainable Swaps event delegation (avoids DOM rebuild on toggle)
+  els.sustainableSwapsList.addEventListener("click", (e) => {
+    const row = e.target.closest(".swap-row");
+    if (!row) return;
+    const id = row.dataset.swapId;
+    const nowActive = !state.activeSwaps.has(id);
+    if (nowActive) state.activeSwaps.add(id);
+    else state.activeSwaps.delete(id);
+    row.classList.toggle("active", nowActive);
+    row.setAttribute("aria-pressed", String(nowActive));
+    const pill = row.querySelector(".switch-pill");
+    if (pill) pill.textContent = nowActive ? "✓ Active" : "+ Enable";
+    updateImpactSimulator();
   });
 
   // Calculators & copy
@@ -717,13 +820,17 @@ function wireEvents() {
   // Gemini Settings Modal
   els.openAiSettingsBtn.addEventListener("click", () => {
     els.geminiKeyInput.value = state.geminiKey;
-    els.aiSettingsModal.classList.remove("hidden");
+    openModal(els.aiSettingsModal, els.geminiKeyInput);
   });
-  els.closeAiModalBtn.addEventListener("click", () => els.aiSettingsModal.classList.add("hidden"));
+  els.closeAiModalBtn.addEventListener("click", () => closeModal(els.aiSettingsModal));
+  els.aiSettingsModal.addEventListener("click", (e) => {
+    if (e.target === els.aiSettingsModal) closeModal(els.aiSettingsModal);
+  });
   els.saveGeminiKeyBtn.addEventListener("click", () => {
     state.geminiKey = els.geminiKeyInput.value.trim();
-    sessionStorage.setItem("aerohearth_gemini_key", state.geminiKey);
-    els.aiSettingsModal.classList.add("hidden");
+    if (state.geminiKey) sessionStorage.setItem("aerohearth_gemini_key", state.geminiKey);
+    else sessionStorage.removeItem("aerohearth_gemini_key");
+    closeModal(els.aiSettingsModal);
     updateAiBadge(state.geminiKey ? "gemini_live" : "local_optimizer");
     runAiOptimization();
   });
@@ -731,7 +838,7 @@ function wireEvents() {
     state.geminiKey = "";
     sessionStorage.removeItem("aerohearth_gemini_key");
     els.geminiKeyInput.value = "";
-    els.aiSettingsModal.classList.add("hidden");
+    closeModal(els.aiSettingsModal);
     updateAiBadge("local_optimizer");
     runAiOptimization();
   });
@@ -771,10 +878,11 @@ async function init() {
   renderSwapsList();
   updateImpactSimulator();
   updateCorsiCalculator();
+  if (!els.locationModal.classList.contains("hidden")) {
+    setBackgroundInert(true);
+    els.grantLocationBtn.focus();
+  }
   await loadCities();
-  // Keep location permission modal visible on load so permission is explicitly asked first,
-  // while preloading a baseline city in the background if user hasn't responded yet?
-  // Better: ask permission cleanly first; clicking Allow triggers navigator.geolocation immediately!
 }
 
 init();
